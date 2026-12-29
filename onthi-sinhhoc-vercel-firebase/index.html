@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Trinh Sát Sinh Học 🌸 Ôn Thi 252 Câu Sinh Học – Di Truyền (Chibi AOT Pink)</title>
+  <title>Trinh Sát Sinh Học 🌸 Ôn Thi Sinh Học – Di Truyền (Chibi AOT Pink)</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@500;600;700;800;900&family=Quicksand:wght@600;700&display=swap" rel="stylesheet" />
@@ -652,8 +652,9 @@ async function pushBankToFirebase(silent = false) {
   } catch (err) {
     console.error('Push Firebase failed:', err);
     STATE.cloud.status = 'error';
-    STATE.cloud.errorMsg = err?.message || 'Bị từ chối quyền ghi (kiểm tra Firestore Rules)';
-    showToast('❌ Lỗi đẩy Firebase: kiểm tra Firestore Rules!');
+    const msg = err?.message || 'Bị từ chối quyền ghi (kiểm tra Firestore Rules)';
+    STATE.cloud.errorMsg = msg;
+    showToast('❌ Lỗi đẩy Firebase: ' + msg);
   } finally {
     STATE.cloud.pushing = false;
     if (STATE.view === 'bank') render();
@@ -726,9 +727,26 @@ function isPinnedLastOption(text) {
  * - Keeps "A và B" / "Tất cả đều đúng" logically accurate by remapping referenced letters dynamically!
  */
 function getSafeImageSrc(src) {
-  const s = String(src || '').trim();
+  let s = String(src || '').trim();
   if (!s) return '';
+  // Reject dangerous protocols or Windows local paths (C:\...)
+  if (/^(javascript:|vbscript:|file:|data:(?!image\/))/i.test(s)) return '';
+  if (/^[a-zA-Z]:[\/]/.test(s)) return '';
+  // Auto-convert GitHub /blob/ page link to direct raw image link
+  const ghBlob = s.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/i);
+  if (ghBlob) {
+    s = `https://raw.githubusercontent.com/${ghBlob[1]}/${ghBlob[2]}/${ghBlob[3]}`;
+  }
+  // Auto-convert Google Drive share link to direct image link
+  const gdFile = s.match(/^https?:\/\/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
+  if (gdFile) {
+    s = `https://lh3.googleusercontent.com/d/${gdFile[1]}`;
+  }
   if (/^(https?:\/\/|\/|\.\/|data:image\/)/i.test(s)) return s;
+  // Auto-prepend ./ for relative folder paths like "images/cau1.png"
+  if (/^[a-zA-Z0-9_.\-\/]+\.(png|jpe?g|gif|webp|svg|bmp)(\?.*)?$/i.test(s) && !s.startsWith('//')) {
+    return './' + s.replace(/^\/+/, '');
+  }
   return '';
 }
 
@@ -992,6 +1010,83 @@ function stopTimer() {
   }
 }
 
+function getQuizRemainingSeconds(quiz) {
+  if (!quiz || !quiz.timeLimitSeconds) return null;
+  return Math.max(0, quiz.timeLimitSeconds - quiz.elapsedSeconds);
+}
+
+function getTimerVisualState(quiz) {
+  const remaining = getQuizRemainingSeconds(quiz);
+  if (remaining === null) {
+    return {
+      icon: '🕒',
+      text: formatTime(quiz ? quiz.elapsedSeconds : 0),
+      pillClass: 'bg-pink-50 dark:bg-pink-950/90 text-pink-700 dark:text-pink-200 border-pink-300 dark:border-pink-800',
+      sidebarBoxClass: '',
+      sidebarBarClass: '',
+      pctLeft: 0,
+      isCountdown: false
+    };
+  }
+  const pctLeft = quiz.timeLimitSeconds > 0 ? Math.max(0, Math.min(100, (remaining / quiz.timeLimitSeconds) * 100)) : 0;
+  if (remaining <= 60) {
+    return {
+      icon: '🚨',
+      text: formatTime(remaining),
+      pillClass: 'bg-rose-600 text-white border-rose-700 animate-pulse shadow-sm',
+      sidebarBoxClass: 'bg-rose-50 dark:bg-rose-950/60 border-rose-400 dark:border-rose-700 text-rose-700 dark:text-rose-200',
+      sidebarBarClass: 'from-rose-500 to-red-600',
+      pctLeft,
+      isCountdown: true
+    };
+  }
+  if (remaining <= 300) {
+    return {
+      icon: '⏰',
+      text: formatTime(remaining),
+      pillClass: 'bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-200 border-amber-400 dark:border-amber-700',
+      sidebarBoxClass: 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200',
+      sidebarBarClass: 'from-amber-400 to-orange-500',
+      pctLeft,
+      isCountdown: true
+    };
+  }
+  return {
+    icon: '⏳',
+    text: formatTime(remaining),
+    pillClass: 'bg-orange-50 dark:bg-orange-950/70 text-orange-700 dark:text-orange-200 border-orange-300 dark:border-orange-700',
+    sidebarBoxClass: 'bg-orange-50/80 dark:bg-orange-950/40 border-orange-200 dark:border-orange-800 text-orange-700 dark:text-orange-200',
+    sidebarBarClass: 'from-amber-400 to-rose-500',
+    pctLeft,
+    isCountdown: true
+  };
+}
+
+function updateTimerDOM(quiz) {
+  const tv = getTimerVisualState(quiz);
+  const el = document.getElementById('quiz-timer-display');
+  if (el) el.textContent = tv.text;
+  const iconEl = document.getElementById('quiz-timer-icon');
+  if (iconEl) iconEl.textContent = tv.icon;
+  const pillEl = document.getElementById('quiz-timer-pill');
+  if (pillEl) {
+    pillEl.className = `inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-extrabold border transition-colors ${tv.pillClass}`;
+  }
+  if (tv.isCountdown) {
+    const sbText = document.getElementById('quiz-sidebar-timer-display');
+    if (sbText) sbText.textContent = tv.text;
+    const sbIcon = document.getElementById('quiz-sidebar-timer-icon');
+    if (sbIcon) sbIcon.textContent = tv.icon;
+    const sbBox = document.getElementById('quiz-sidebar-timer-box');
+    if (sbBox) sbBox.className = `mb-3 p-2.5 rounded-2xl border transition-colors ${tv.sidebarBoxClass}`;
+    const sbBar = document.getElementById('quiz-sidebar-time-bar');
+    if (sbBar) {
+      sbBar.style.width = `${tv.pctLeft}%`;
+      sbBar.className = `h-full bg-gradient-to-r transition-all duration-700 ${tv.sidebarBarClass}`;
+    }
+  }
+}
+
 function startTimer() {
   stopTimer();
   if (!STATE.quiz) return;
@@ -1001,22 +1096,41 @@ function startTimer() {
       return;
     }
     STATE.quiz.elapsedSeconds += 1;
-    const el = document.getElementById('quiz-timer-display');
-    if (el) el.textContent = formatTime(STATE.quiz.elapsedSeconds);
+    if (STATE.quiz.timeLimitSeconds) {
+      const remaining = getQuizRemainingSeconds(STATE.quiz);
+      updateTimerDOM(STATE.quiz);
+      if (remaining === 300 && !STATE.quiz.warned5Min) {
+        STATE.quiz.warned5Min = true;
+        showToast('⏰ Còn 5 phút nữa hết giờ! Hãy kiểm tra lại các câu chưa làm.');
+      } else if (remaining === 60 && !STATE.quiz.warned1Min) {
+        STATE.quiz.warned1Min = true;
+        showToast('🚨 Còn đúng 1 phút cuối cùng! Hệ thống sẽ tự nộp khi về 00:00.');
+      } else if (remaining <= 0) {
+        const mins = Math.max(1, Math.round(STATE.quiz.timeLimitSeconds / 60));
+        stopTimer();
+        STATE.quiz.timedOut = true;
+        submitQuiz();
+        showToast(`⏰ Đã hết ${mins} phút! Hệ thống đã tự động nộp bài và chấm điểm.`);
+      }
+    } else {
+      updateTimerDOM(STATE.quiz);
+    }
   }, 1000);
 }
 
-function startQuiz(questionsList, title, instantOverride = null) {
+function startQuiz(questionsList, title, instantOverride = null, options = {}) {
   if (!questionsList || questionsList.length === 0) {
     showToast('⚠️ Chưa có câu hỏi nào trong mục bạn chọn!');
     return;
   }
   stopTimer();
   const useInstant = instantOverride !== null ? instantOverride : STATE.home.instantMode;
-  const orderedQuestions = STATE.home.shuffleQuestions ? shuffleArray(questionsList) : questionsList.slice();
+  const shouldShuffleQ = Boolean(options.forceShuffleQuestions) || STATE.home.shuffleQuestions;
+  const shouldShuffleOpt = Boolean(options.forceShuffleOptions) || STATE.home.shuffleOptions;
+  const orderedQuestions = shouldShuffleQ ? shuffleArray(questionsList) : questionsList.slice();
   const items = orderedQuestions.map(q => ({
     question: cloneData(q),
-    displayOptions: buildOptionDisplay(q, STATE.home.shuffleOptions)
+    displayOptions: buildOptionDisplay(q, shouldShuffleOpt)
   }));
 
   STATE.quiz = {
@@ -1024,7 +1138,12 @@ function startQuiz(questionsList, title, instantOverride = null) {
     items,
     instantMode: useInstant,
     singleView: STATE.home.singleView,
-    optionsShuffled: STATE.home.shuffleOptions,
+    optionsShuffled: shouldShuffleOpt,
+    examMode: options.examMode || 'normal',
+    timeLimitSeconds: options.timeLimitSeconds ? Number(options.timeLimitSeconds) : null,
+    timedOut: false,
+    warned5Min: false,
+    warned1Min: false,
     answers: {},      // questionId -> array of selected origIdx
     revealed: {},     // questionId -> boolean (used in instantMode)
     currentIndex: 0,
@@ -1040,6 +1159,27 @@ function startQuiz(questionsList, title, instantOverride = null) {
 
 function startAllQuestions(instantOverride = null) {
   startQuiz(STATE.questions, `Toàn bộ ${STATE.questions.length} câu Sinh học – Di truyền`, instantOverride);
+}
+
+function startRandom80Exam(minutes = 30, count = 80) {
+  if (!STATE.questions || STATE.questions.length === 0) {
+    showToast('⚠️ Chưa có câu hỏi nào trong ngân hàng!');
+    return;
+  }
+  const drawCount = Math.min(count, STATE.questions.length);
+  const picked = shuffleArray(STATE.questions).slice(0, drawCount);
+  const title = `Đề thi ngẫu nhiên ${drawCount} câu / ${minutes} phút`;
+  startQuiz(picked, title, false, {
+    examMode: 'random80',
+    timeLimitSeconds: minutes * 60,
+    forceShuffleQuestions: true,
+    forceShuffleOptions: true
+  });
+  if (drawCount < count) {
+    showToast(`🎲 Ngân hàng hiện có ${drawCount} câu — đã bốc toàn bộ ${drawCount} câu (${minutes} phút)!`);
+  } else {
+    showToast(`🎲 Đã bốc ngẫu nhiên ${drawCount}/${STATE.questions.length} câu (đã tráo câu & A/B/C/D) — Thời gian: ${minutes} phút!`);
+  }
 }
 
 function startSingleTopic(topicId, instantOverride = null) {
@@ -1074,7 +1214,7 @@ function handleHeaderHomeClick() {
 
 function requestReturnHome() {
   const answeredCount = STATE.quiz ? Object.keys(STATE.quiz.answers).filter(id => (STATE.quiz.answers[id] || []).length > 0).length : 0;
-  if (answeredCount > 0) {
+  if (answeredCount > 0 || (STATE.quiz && STATE.quiz.examMode === 'random80')) {
     openConfirmModal(
       'Quay về Trang chủ?',
       `Bạn đã làm ${answeredCount}/${STATE.quiz.items.length} câu. Nếu quay về Trang chủ bây giờ, tiến độ bài làm hiện tại sẽ không được lưu.`,
@@ -1241,6 +1381,8 @@ function requestSubmitQuiz() {
 function submitQuiz() {
   if (!STATE.quiz) return;
   stopTimer();
+  closeConfirmModal();
+  closeImageLightbox();
   const wrongItems = [];
   const correctItems = [];
   const topicStatsMap = {};
@@ -1281,7 +1423,12 @@ function submitQuiz() {
     wrongCount: wrongItems.length,
     unansweredCount: wrongItems.filter(x => x.isUnanswered).length,
     score10,
-    elapsedSeconds: STATE.quiz.elapsedSeconds,
+    elapsedSeconds: STATE.quiz.timeLimitSeconds
+      ? Math.min(STATE.quiz.elapsedSeconds, STATE.quiz.timeLimitSeconds)
+      : STATE.quiz.elapsedSeconds,
+    timeLimitSeconds: STATE.quiz.timeLimitSeconds || null,
+    timedOut: Boolean(STATE.quiz.timedOut),
+    examMode: STATE.quiz.examMode || 'normal',
     wrongItems,
     correctItems,
     topicBreakdown,
@@ -1367,6 +1514,9 @@ function renderHome() {
             <button onclick="startAllQuestions(true)" class="px-5 py-3 rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white font-extrabold text-sm sm:text-base shadow-lg shadow-emerald-500/20 active:scale-95 transition flex items-center gap-2">
               <span>⚡</span><span>Luyện tập: Giải thích ngay (${totalQ} câu)</span>
             </button>
+            <button onclick="startRandom80Exam(30, 80)" class="px-5 py-3 rounded-full bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 hover:from-amber-600 hover:to-rose-600 text-white font-extrabold text-sm sm:text-base shadow-lg shadow-orange-500/25 active:scale-95 transition flex items-center gap-2">
+              <span>⏱️</span><span>Thi nhanh: Bốc ${Math.min(80, totalQ)} câu / 30p</span>
+            </button>
           </div>
         </div>
 
@@ -1395,7 +1545,7 @@ function renderHome() {
     </section>
 
     <!-- MODE & SETTINGS BAR -->
-    <section class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-5">
+    <section class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-5">
       <button onclick="setInstantMode(false)" class="text-left p-4 rounded-3xl border-2 transition-all ${!isInstant
         ? 'border-pink-500 bg-white dark:bg-[#2d0b1f] shadow-kawaii'
         : 'border-pink-200/80 dark:border-pink-900 bg-white/70 dark:bg-[#230817]/70 opacity-80 hover:opacity-100'}">
@@ -1421,6 +1571,18 @@ function renderHome() {
         </div>
         <p class="text-xs text-slate-600 dark:text-pink-200/75 leading-relaxed">
           Bấm chọn đáp án là <b>chấm Đúng/Sai lập tức</b> và mở giải thích đầy đủ từng ý A/B/C/D ngay bên dưới. Hỗ trợ chọn từng chuyên đề hoặc gộp nhiều phần!
+        </p>
+      </button>
+
+      <button onclick="startRandom80Exam(30, 80)" class="text-left p-4 rounded-3xl border-2 border-orange-400 dark:border-orange-700 bg-gradient-to-br from-amber-50/90 via-orange-50/80 to-rose-50/90 dark:from-orange-950/50 dark:to-rose-950/40 hover:border-orange-500 shadow-lg shadow-orange-500/10 hover:scale-[1.01] active:scale-[0.99] transition-all">
+        <div class="flex items-center justify-between gap-2 mb-1">
+          <span class="font-extrabold text-sm sm:text-base text-orange-700 dark:text-orange-300 flex items-center gap-2">
+            <span>⏱️</span><span>Thi bốc ${Math.min(80, totalQ)} câu / 30 phút</span>
+          </span>
+          <span class="shrink-0 text-[11px] font-extrabold px-2.5 py-0.5 rounded-full bg-gradient-to-r from-amber-500 to-rose-500 text-white">Bắt đầu</span>
+        </div>
+        <p class="text-xs text-slate-600 dark:text-pink-200/80 leading-relaxed">
+          Bốc ngẫu nhiên <b>${Math.min(80, totalQ)}/${totalQ} câu</b> (tự tráo câu &amp; đáp án A/B/C/D), đồng hồ <b>đếm ngược 30:00</b>, nhắc mốc 5p/1p và tự động thu bài khi hết giờ.
         </p>
       </button>
     </section>
@@ -1523,7 +1685,7 @@ function renderQuestionCard(item, idx, showReveal) {
 
     const optImgSrc = getSafeImageSrc(opt.image);
     return `
-      <button type="button" onclick="selectOption(${q.id}, ${opt.origIdx})" ${isRevealed ? 'disabled' : ''} class="w-full text-left p-3 sm:p-3.5 rounded-2xl border-2 transition-all flex items-start gap-3 ${btnClass} ${isRevealed ? 'cursor-default' : 'cursor-pointer active:scale-[0.995]'}">
+      <button type="button" onclick="selectOption(${q.id}, ${opt.origIdx})" aria-disabled="${isRevealed ? 'true' : 'false'}" class="w-full text-left p-3 sm:p-3.5 rounded-2xl border-2 transition-all flex items-start gap-3 ${btnClass} ${isRevealed ? 'cursor-default' : 'cursor-pointer active:scale-[0.995]'}">
         <span class="w-7 h-7 rounded-xl flex items-center justify-center font-extrabold text-xs shrink-0 ${badgeClass}">
           ${opt.letter}
         </span>
@@ -1617,6 +1779,13 @@ function renderQuestionCard(item, idx, showReveal) {
 
 function getChibiCheerState(stats) {
   if (!STATE.quiz) return { who: 'levi', msg: 'Tập trung hết sức nào!' };
+  const remaining = getQuizRemainingSeconds(STATE.quiz);
+  if (remaining !== null && remaining <= 60) {
+    return { who: 'eren', msg: `Còn dưới 1 phút! Kiểm tra gấp các câu chưa tô xanh rồi bấm Nộp bài ngay!! 🚨` };
+  }
+  if (remaining !== null && remaining <= 300) {
+    return { who: 'levi', msg: `Còn dưới 5 phút thôi! Rà soát nhanh các câu còn trống (${stats.total - stats.answered} câu) nào ⏰` };
+  }
   if (STATE.quiz.instantMode && (stats.correct + stats.wrong) > 0) {
     const rate = stats.correct / (stats.correct + stats.wrong);
     if (rate >= 0.8) return { who: 'sasha', msg: `Đỉnh quá! Đúng ${stats.correct}/${stats.correct + stats.wrong} câu rồi, thưởng khoai tây nè 🥔✨` };
@@ -1635,6 +1804,7 @@ function renderQuiz() {
   const stats = getLiveStats();
   const cheer = getChibiCheerState(stats);
   const pctDone = stats.total > 0 ? Math.round((stats.answered / stats.total) * 100) : 0;
+  const tv = getTimerVisualState(quiz);
 
   const navButtonsHtml = quiz.items.map((item, i) => {
     const q = item.question;
@@ -1707,8 +1877,8 @@ function renderQuiz() {
 
       <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
         <!-- Timer -->
-        <span class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-extrabold bg-pink-50 dark:bg-pink-950/90 text-pink-700 dark:text-pink-200 border border-pink-300 dark:border-pink-800">
-          <span>🕒</span><span id="quiz-timer-display">${formatTime(quiz.elapsedSeconds)}</span>
+        <span id="quiz-timer-pill" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-extrabold border transition-colors ${tv.pillClass}" title="${tv.isCountdown ? 'Thời gian làm bài còn lại' : 'Thời gian đã làm'}">
+          <span id="quiz-timer-icon">${tv.icon}</span><span id="quiz-timer-display">${tv.text}</span>
         </span>
 
         <!-- Live Score or Answered Counter -->
@@ -1789,6 +1959,17 @@ function renderQuiz() {
 
         <!-- Question Navigator Card -->
         <div class="rounded-3xl bg-white/95 dark:bg-[#240818]/95 border-2 border-pink-200 dark:border-pink-900 p-4 shadow-kawaii-sm">
+          ${tv.isCountdown ? `
+            <div id="quiz-sidebar-timer-box" class="mb-3 p-2.5 rounded-2xl border transition-colors ${tv.sidebarBoxClass}">
+              <div class="flex items-center justify-between text-[11px] font-extrabold mb-1">
+                <span><span id="quiz-sidebar-timer-icon">${tv.icon}</span> Thời gian còn lại</span>
+                <span id="quiz-sidebar-timer-display" class="text-sm font-black tracking-wide">${tv.text}</span>
+              </div>
+              <div class="w-full h-1.5 rounded-full bg-white/80 dark:bg-black/30 overflow-hidden">
+                <div id="quiz-sidebar-time-bar" class="h-full bg-gradient-to-r transition-all duration-700 ${tv.sidebarBarClass}" style="width:${tv.pctLeft}%"></div>
+              </div>
+            </div>
+          ` : ''}
           <div class="flex items-center justify-between mb-2">
             <h4 class="font-extrabold text-xs sm:text-sm text-pink-700 dark:text-pink-200">📋 Danh sách câu hỏi</h4>
             <span class="text-xs font-extrabold text-emerald-600 dark:text-emerald-400">${pctDone}%</span>
@@ -1967,11 +2148,21 @@ function renderResult() {
             <span class="text-xs font-extrabold uppercase tracking-wider text-pink-500 dark:text-pink-300">Tổng kết bài thi</span>
             <h1 class="font-display font-black text-xl sm:text-2xl text-pink-700 dark:text-pink-100">${escapeHtml(res.title)}</h1>
             <p class="text-xs sm:text-sm font-bold text-slate-600 dark:text-pink-200/80 mt-0.5">
-              ⏱️ Thời gian làm bài: <b>${formatTime(res.elapsedSeconds)}</b>
+              ⏱️ Thời gian làm bài: <b>${formatTime(res.elapsedSeconds)}${res.timeLimitSeconds ? ` / ${formatTime(res.timeLimitSeconds)}` : ''}</b>
             </p>
+            ${res.timedOut ? `
+              <span class="inline-flex items-center gap-1 mt-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-200 border border-rose-300 dark:border-rose-800">
+                ⏰ Hết giờ — Hệ thống đã tự động nộp bài
+              </span>
+            ` : ''}
           </div>
         </div>
         <div class="flex flex-wrap gap-2">
+          ${res.examMode === 'random80' ? `
+            <button onclick="startRandom80Exam(30, 80)" class="px-4 py-2.5 rounded-full bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 hover:from-amber-600 hover:to-rose-600 text-white text-xs sm:text-sm font-extrabold shadow-sm transition">
+              🎲 Bốc đề ${Math.min(80, STATE.questions.length)} câu / 30p mới
+            </button>
+          ` : ''}
           ${res.wrongCount > 0 ? `
             <button onclick="retryWrongQuestions(true)" class="px-4 py-2.5 rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white text-xs sm:text-sm font-extrabold shadow-sm transition">
               ⚡ Ôn lại ${res.wrongCount} câu sai (Giải thích ngay)
@@ -2073,6 +2264,11 @@ function renderResult() {
             📝 Thi lại ${res.wrongCount} câu sai
           </button>
         ` : ''}
+        ${res.examMode === 'random80' ? `
+          <button onclick="startRandom80Exam(30, 80)" class="px-5 py-2.5 rounded-full bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 hover:from-amber-600 hover:to-rose-600 text-white font-extrabold text-sm shadow-sm transition">
+            🎲 Thi đề ${Math.min(80, STATE.questions.length)} câu / 30p mới
+          </button>
+        ` : ''}
         <button onclick="handleHeaderHomeClick()" class="px-5 py-2.5 rounded-full bg-pink-100 hover:bg-pink-200 dark:bg-pink-950 text-pink-700 dark:text-pink-200 font-extrabold text-sm border border-pink-300 dark:border-pink-800 transition">
           🏠 Quay về Trang chủ
         </button>
@@ -2148,6 +2344,12 @@ function setBankTab(tab) {
 function updateBankSearch(val) {
   STATE.bank.search = val;
   render();
+  const el = document.getElementById('bank-search-input');
+  if (el) {
+    el.focus();
+    const len = el.value.length;
+    el.setSelectionRange(len, len);
+  }
 }
 
 function updateBankTopicFilter(val) {
@@ -2184,7 +2386,7 @@ function renderBank() {
   if (STATE.bank.activeTab === 'questions') {
     bodyHtml = `
       <div class="rounded-3xl bg-white/95 dark:bg-[#240818]/95 border-2 border-pink-200 dark:border-pink-900 p-4 mb-4 flex flex-wrap items-center gap-2.5">
-        <input type="text" value="${escapeHtml(STATE.bank.search)}" oninput="updateBankSearch(this.value)" placeholder="Tìm theo mã câu (#23, 129) hoặc từ khóa..." class="flex-1 min-w-[200px] px-4 py-2 rounded-full border-2 border-pink-200 dark:border-pink-800 bg-pink-50/40 dark:bg-[#190611] text-xs sm:text-sm font-semibold focus:outline-none focus:border-pink-500" />
+        <input id="bank-search-input" type="text" value="${escapeHtml(STATE.bank.search)}" oninput="updateBankSearch(this.value)" placeholder="Tìm theo mã câu (#23, 129) hoặc từ khóa..." class="flex-1 min-w-[200px] px-4 py-2 rounded-full border-2 border-pink-200 dark:border-pink-800 bg-pink-50/40 dark:bg-[#190611] text-xs sm:text-sm font-semibold focus:outline-none focus:border-pink-500" />
         <select onchange="updateBankTopicFilter(this.value)" class="px-3 py-2 rounded-full border-2 border-pink-200 dark:border-pink-800 bg-white dark:bg-[#190611] text-xs font-bold max-w-[240px]">
           <option value="all">Tất cả chuyên đề (${STATE.questions.length})</option>
           ${STATE.topics.map(t => `<option value="${t.id}" ${STATE.bank.topicFilter === t.id ? 'selected' : ''}>${escapeHtml(t.short)} (${getQuestionsByTopic(t.id).length})</option>`).join('')}
@@ -2838,7 +3040,7 @@ function executeDeleteTopic(topicId, deleteQuestions) {
   showToast('🗑️ Đã xóa chuyên đề!');
 }
 
-function openTopicAssignModal(topicId, filterText = '') {
+function openTopicAssignModal(topicId, filterText = '', keepFocus = false) {
   const t = getTopicById(topicId);
   const f = filterText.trim().toLowerCase();
   const list = STATE.questions.filter(q => !f || String(q.id) === f || q.text.toLowerCase().includes(f));
@@ -2847,7 +3049,7 @@ function openTopicAssignModal(topicId, filterText = '') {
       <h3 class="font-display font-black text-base sm:text-lg text-pink-700 dark:text-pink-200">📋 Gán câu hỏi vào: ${escapeHtml(t.short)}</h3>
       <button onclick="closeEditorModal()" class="w-8 h-8 rounded-full bg-pink-100 dark:bg-pink-950 text-pink-600 font-extrabold">✕</button>
     </div>
-    <input type="text" value="${escapeHtml(filterText)}" oninput="openTopicAssignModal('${topicId}', this.value)" placeholder="Lọc theo số câu hoặc từ khóa..." class="w-full px-3.5 py-2 mb-3 rounded-full border-2 border-pink-200 dark:border-pink-800 bg-pink-50/40 dark:bg-[#1a0511] text-xs font-semibold" />
+    <input id="topic-assign-search" type="text" value="${escapeHtml(filterText)}" oninput="openTopicAssignModal('${topicId}', this.value, true)" placeholder="Lọc theo số câu hoặc từ khóa..." class="w-full px-3.5 py-2 mb-3 rounded-full border-2 border-pink-200 dark:border-pink-800 bg-pink-50/40 dark:bg-[#1a0511] text-xs font-semibold" />
     <div class="max-h-[55vh] overflow-y-auto space-y-1.5 pr-1">
       ${list.map(q => {
         const belongs = q.topic === topicId;
@@ -2863,6 +3065,14 @@ function openTopicAssignModal(topicId, filterText = '') {
       <button onclick="closeEditorModal(); render();" class="px-5 py-2 rounded-full text-xs font-extrabold bg-pink-500 text-white">Xong</button>
     </div>
   `);
+  if (keepFocus) {
+    const el = document.getElementById('topic-assign-search');
+    if (el) {
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    }
+  }
 }
 
 function assignQuestionTopic(qId, topicId, checked) {
