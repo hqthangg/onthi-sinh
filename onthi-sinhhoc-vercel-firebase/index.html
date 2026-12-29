@@ -12,6 +12,8 @@
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
   <script src="./firebase-config.js"></script>
+  <!-- JSZip for reading Microsoft Word (.docx) files directly in browser -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
   <script>
     tailwind.config = {
       darkMode: 'class',
@@ -731,7 +733,7 @@ function getSafeImageSrc(src) {
   if (!s) return '';
   // Reject dangerous protocols or Windows local paths (C:\...)
   if (/^(javascript:|vbscript:|file:|data:(?!image\/))/i.test(s)) return '';
-  if (/^[a-zA-Z]:[\/]/.test(s)) return '';
+  if (/^[a-zA-Z]:[\\/]/.test(s)) return '';
   // Auto-convert GitHub /blob/ page link to direct raw image link
   const ghBlob = s.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/i);
   if (ghBlob) {
@@ -2397,6 +2399,9 @@ function renderBank() {
           <option value="note" ${STATE.bank.specialFilter === 'note' ? 'selected' : ''}>Có ghi chú lưu ý</option>
           <option value="image" ${STATE.bank.specialFilter === 'image' ? 'selected' : ''}>🖼️ Có hình ảnh</option>
         </select>
+        <button onclick="openDocImportModal()" class="px-4 py-2 rounded-full bg-gradient-to-r from-fuchsia-500 to-purple-500 hover:from-fuchsia-600 hover:to-purple-600 text-white text-xs font-extrabold shadow-xs transition" title="Tải file Word (.docx) hoặc dán văn bản để AI tự nhận diện câu hỏi, đáp án và viết giải thích">
+          📄 Nhập Word (.docx) bằng AI
+        </button>
         <button onclick="openQuestionEditor(null)" class="px-4 py-2 rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white text-xs font-extrabold shadow-xs transition">
           ➕ Thêm câu hỏi mới
         </button>
@@ -2535,6 +2540,12 @@ function openEditorModal(html) {
   modal.classList.add('flex');
 }
 function closeEditorModal() {
+  if (typeof DOC_IMPORT !== 'undefined') {
+    DOC_IMPORT.modalOpen = false;
+    if (DOC_IMPORT.running) {
+      DOC_IMPORT.aborted = true;
+    }
+  }
   const modal = document.getElementById('bank-editor-modal');
   modal.classList.add('hidden');
   modal.classList.remove('flex');
@@ -2926,6 +2937,782 @@ function saveQuestionDraft() {
   closeEditorModal();
   render();
   showToast(d.isNew ? `✅ Đã thêm câu #${cleanQ.id}!` : `✅ Đã cập nhật câu #${cleanQ.id}!`);
+}
+
+
+// ============================================================================
+// 8B. AI WORD (.DOCX) & TEXT BULK QUESTION IMPORTER
+// ============================================================================
+const DOC_IMPORT = {
+  modalOpen: false,
+  fileName: '',
+  rawText: '',
+  targetTopic: '',
+  newTopicName: '',
+  withExplain: true,
+  skipDuplicates: true,
+  running: false,
+  aborted: false,
+  progressText: '',
+  progressPct: 0,
+  errorMsg: '',
+  results: [] // [{ selected, text, options:[{text,explain}], correct:[idx], note, answerSource:'file'|'ai', duplicateLabel:'' }]
+};
+
+function stripWordClueTags(str) {
+  return String(str || '').replace(/«ĐÁNH DẤU:[^»]*»|«\/»/g, '').replace(/[ \t]+/g, ' ').trim();
+}
+
+function normalizeQuestionText(str) {
+  return stripWordClueTags(str)
+    .replace(/^(?:câu|cau|bài|bai)\s*\d+\s*[:\.\-\)]*\s*/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]+/gi, ' ')
+    .trim();
+}
+
+function findDuplicateQuestionId(qText) {
+  const norm = normalizeQuestionText(qText);
+  if (!norm || norm.length < 12) return null;
+  for (const existing of STATE.questions) {
+    const eNorm = normalizeQuestionText(existing.text);
+    if (!eNorm) continue;
+    if (norm === eNorm) return existing.id;
+    if (norm.length >= 28 && eNorm.length >= 28) {
+      if (norm.includes(eNorm) || eNorm.includes(norm)) return existing.id;
+    }
+  }
+  return null;
+}
+
+function getRunFormattingFlags(rNode) {
+  const flags = { bold: false, underline: false, color: false, highlight: false };
+  const rPrList = rNode.getElementsByTagNameNS('*', 'rPr');
+  if (!rPrList || !rPrList.length) return flags;
+  const rPr = rPrList[0];
+
+  const bNodes = rPr.getElementsByTagNameNS('*', 'b');
+  if (bNodes.length > 0) {
+    const val = (bNodes[0].getAttribute('w:val') || bNodes[0].getAttribute('val') || 'true').toLowerCase();
+    if (val !== '0' && val !== 'false') flags.bold = true;
+  }
+
+  const uNodes = rPr.getElementsByTagNameNS('*', 'u');
+  if (uNodes.length > 0) {
+    const val = (uNodes[0].getAttribute('w:val') || uNodes[0].getAttribute('val') || 'single').toLowerCase();
+    if (val !== 'none') flags.underline = true;
+  }
+
+  const cNodes = rPr.getElementsByTagNameNS('*', 'color');
+  if (cNodes.length > 0) {
+    const val = (cNodes[0].getAttribute('w:val') || cNodes[0].getAttribute('val') || '').toLowerCase();
+    if (val && !['auto', '000000', '111111', '222222', '333333', '444444', 'ffffff'].includes(val)) {
+      flags.color = true;
+    }
+  }
+
+  const hNodes = rPr.getElementsByTagNameNS('*', 'highlight');
+  if (hNodes.length > 0) {
+    const val = (hNodes[0].getAttribute('w:val') || hNodes[0].getAttribute('val') || '').toLowerCase();
+    if (val && val !== 'none' && val !== 'white') flags.highlight = true;
+  }
+
+  const shdNodes = rPr.getElementsByTagNameNS('*', 'shd');
+  if (shdNodes.length > 0) {
+    const fill = (shdNodes[0].getAttribute('w:fill') || shdNodes[0].getAttribute('fill') || '').toLowerCase();
+    if (fill && !['auto', 'ffffff', '000000', 'clear', 'none'].includes(fill)) {
+      flags.highlight = true;
+    }
+  }
+  return flags;
+}
+
+function extractParagraphWithClues(pNode) {
+  const runs = Array.from(pNode.getElementsByTagNameNS('*', 'r'));
+  if (!runs.length) return (pNode.textContent || '').trim();
+
+  const segments = [];
+  for (const r of runs) {
+    let runText = '';
+    for (const child of Array.from(r.childNodes)) {
+      const ln = child.localName || '';
+      if (ln === 't') runText += child.textContent || '';
+      else if (ln === 'tab') runText += '  ';
+      else if (ln === 'br' || ln === 'cr') runText += '\n';
+    }
+    if (!runText) continue;
+    const f = getRunFormattingFlags(r);
+    const marks = [];
+    if (f.color) marks.push('màu nổi');
+    if (f.highlight) marks.push('tô nền');
+    if (f.underline) marks.push('gạch chân');
+    if (f.bold) marks.push('in đậm');
+    segments.push({ text: runText, marks, strongMark: f.color || f.highlight || f.underline, bold: f.bold });
+  }
+
+  const plain = segments.map(s => s.text).join('').trim();
+  if (!plain) return '';
+
+  const isQuestionHeading = /^(?:câu|cau|bài|bai)\s*\d+\s*[:\.\-\)]/i.test(plain);
+  const isOptionLine = /^(?:[*\-•☐☑○●]\s*)?[A-F][\.\):]\s+/i.test(plain);
+  const allBold = segments.every(s => !s.text.trim() || s.bold);
+
+  let out = '';
+  let curTag = '';
+  let buf = '';
+  const flush = () => {
+    if (!buf) return;
+    if (curTag && buf.trim()) {
+      out += `«ĐÁNH DẤU:${curTag}»${buf}«/»`;
+    } else {
+      out += buf;
+    }
+    buf = '';
+  };
+
+  for (const seg of segments) {
+    const keptMarks = [];
+    if (seg.strongMark) {
+      for (const m of seg.marks) {
+        if (m !== 'in đậm') keptMarks.push(m);
+      }
+    }
+    if (seg.bold && !isQuestionHeading && (isOptionLine || !allBold)) {
+      keptMarks.push('in đậm');
+    }
+    const tag = keptMarks.join('+');
+    if (tag !== curTag) {
+      flush();
+      curTag = tag;
+    }
+    buf += seg.text;
+  }
+  flush();
+  return out.replace(/[ \t]+/g, ' ').trim();
+}
+
+function collectDocxBlockLines(container, outLines) {
+  for (const child of Array.from(container.childNodes)) {
+    const ln = child.localName || '';
+    if (ln === 'p') {
+      const line = extractParagraphWithClues(child);
+      if (line) outLines.push(line);
+    } else if (ln === 'tbl') {
+      const rows = Array.from(child.getElementsByTagNameNS('*', 'tr'));
+      for (const tr of rows) {
+        const cells = Array.from(tr.getElementsByTagNameNS('*', 'tc')).map(tc => {
+          const ps = Array.from(tc.getElementsByTagNameNS('*', 'p'))
+            .map(p => extractParagraphWithClues(p))
+            .filter(Boolean);
+          return ps.join(' ');
+        }).filter(Boolean);
+        if (cells.length) outLines.push(cells.join(' | '));
+      }
+    } else if (ln === 'sdt' || ln === 'sdtContent') {
+      // Unwrap Word Content Controls (common in Google Docs / modern templates)
+      collectDocxBlockLines(child, outLines);
+    }
+  }
+}
+
+async function extractTextFromDocxFile(file) {
+  if (typeof window.JSZip === 'undefined') {
+    throw new Error('Thư viện đọc .docx (JSZip) chưa tải xong. Hãy kiểm tra kết nối mạng và thử lại!');
+  }
+  const buf = await file.arrayBuffer();
+  const zip = await window.JSZip.loadAsync(buf);
+  const docFile = zip.file('word/document.xml');
+  if (!docFile) {
+    throw new Error('Không tìm thấy nội dung word/document.xml. Hãy đảm bảo đây là tệp Word .docx hợp lệ.');
+  }
+  const xmlStr = await docFile.async('string');
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(xmlStr, 'application/xml');
+  const body = xmlDoc.getElementsByTagNameNS('*', 'body')[0];
+  if (!body) throw new Error('Cấu trúc tệp .docx không hợp lệ.');
+
+  const lines = [];
+  collectDocxBlockLines(body, lines);
+  return lines.join('\n').trim();
+}
+
+function splitDocTextIntoChunks(rawText, maxChars = 1900) {
+  const cleaned = String(rawText || '').replace(/\r\n/g, '\n').trim();
+  if (!cleaned) return { chunks: [], answerKeyHint: '' };
+
+  let mainText = cleaned;
+  let answerKeyHint = '';
+  const keyMatch = cleaned.match(/\n\s*(?:#*\s*\**\s*)(?:bảng\s+đáp\s+án|đáp\s+án\s+tổng\s+hợp|đáp\s+án\s+tham\s+khảo|đáp\s+án\s+chi\s+tiết)[\s\S]*$/i);
+  if (keyMatch && keyMatch.index > cleaned.length * 0.4) {
+    const candidateKey = keyMatch[0].trim();
+    if (candidateKey.length <= 1200) {
+      answerKeyHint = candidateKey;
+      mainText = cleaned.slice(0, keyMatch.index).trim();
+    }
+  }
+
+  const lines = mainText.split('\n');
+  const blocks = [];
+  let curBlock = [];
+  const qStartRegex = /^(?:#+\s*)?(?:\*\*\s*)?(?:câu|cau|question|bài)\s*\d+\s*[:\.\-\)]|^(?:\*\*\s*)?\d{1,3}\s*[\.\)]\s+\S/i;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (qStartRegex.test(trimmed) && curBlock.length > 0) {
+      blocks.push(curBlock.join('\n'));
+      curBlock = [trimmed];
+    } else {
+      curBlock.push(trimmed);
+    }
+  }
+  if (curBlock.length > 0) blocks.push(curBlock.join('\n'));
+
+  // Reserve exact budget for answerKeyHint so final prompt ALWAYS stays well under /api/chat 4000-char limit
+  const keyBudget = answerKeyHint ? Math.min(820, answerKeyHint.length) + 70 : 0;
+  const effectiveLimit = Math.max(1000, maxChars - keyBudget);
+  const chunks = [];
+  let curChunk = '';
+
+  for (const blk of blocks) {
+    if (blk.length > effectiveLimit) {
+      if (curChunk) {
+        chunks.push(curChunk);
+        curChunk = '';
+      }
+      let sub = '';
+      for (const ln of blk.split('\n')) {
+        if ((sub + '\n' + ln).length > effectiveLimit && sub) {
+          chunks.push(sub);
+          sub = ln;
+        } else {
+          sub = sub ? (sub + '\n' + ln) : ln;
+        }
+      }
+      if (sub) chunks.push(sub);
+    } else if ((curChunk ? curChunk.length + 2 : 0) + blk.length > effectiveLimit) {
+      if (curChunk) chunks.push(curChunk);
+      curChunk = blk;
+    } else {
+      curChunk = curChunk ? (curChunk + '\n\n' + blk) : blk;
+    }
+  }
+  if (curChunk) chunks.push(curChunk);
+
+  return { chunks, answerKeyHint };
+}
+
+async function callAIForDocChunk(chunkText, answerKeyHint, withExplain, seenInFile) {
+  const explainRule = withExplain
+    ? 'Viết "explain" ngắn gọn (1 câu) giải thích rõ vì sao mỗi phương án Đúng/Sai, và viết "note" mẹo nhớ nhanh (nếu cần).'
+    : 'Để trống "explain": "" cho từng phương án và "note": "" (trừ khi có lưu ý đặc biệt).';
+
+  const header =
+    `Bạn là công cụ trích xuất đề thi trắc nghiệm Sinh học – Di truyền cực kỳ chính xác.\n` +
+    `Hãy đọc đoạn đề thi dưới đây và tách ra TẤT CẢ các câu hỏi trắc nghiệm.\n` +
+    `Quy tắc nhận biết đáp án đúng:\n` +
+    `1. Nếu trong văn bản có ghi rõ đáp án (vd: "Đáp án: B", "→ C", dấu * trước ý) hoặc có ký hiệu định dạng từ Word như «ĐÁNH DẤU:màu nổi» / «ĐÁNH DẤU:tô nền» / «ĐÁNH DẤU:gạch chân» / «ĐÁNH DẤU:in đậm» trên đúng 1 phương án (hoặc đối chiếu Bảng đáp án đính kèm), hãy chọn chính xác phương án đó và đặt "answerSource": "file".\n` +
+    `2. Nếu câu hỏi hoàn toàn KHÔNG có đáp án đánh dấu trong văn bản, hãy tự giải chính xác theo kiến thức Sinh học – Di truyền Y học và đặt "answerSource": "ai".\n` +
+    `3. Loại bỏ các thẻ «ĐÁNH DẤU:...» và «/» khỏi nội dung câu hỏi/phương án đầu ra, bỏ tiền tố "Câu 1:", "A.", "B." ở đầu nội dung.\n` +
+    `4. ${explainRule}\n` +
+    `5. CHỈ trả về DUY NHẤT một mảng JSON hợp lệ (không thêm chữ giải thích nào bên ngoài) dạng:\n` +
+    `[{"text":"Nội dung câu hỏi","options":[{"text":"Nội dung ý A","explain":"..."},{"text":"Nội dung ý B","explain":"..."}],"correct":[0],"note":"","answerSource":"file"}]\n` +
+    `(trong đó "correct" là mảng chỉ số bắt đầu từ 0: A=0, B=1, C=2, D=3...)\n\n`;
+
+  const bodyPart = `--- NỘI DUNG ĐỀ THI ---\n${chunkText}`;
+  let keyPart = '';
+  if (answerKeyHint) {
+    const availForKey = Math.max(0, 3850 - header.length - bodyPart.length - 50);
+    if (availForKey > 80) {
+      keyPart = `--- BẢNG ĐÁP ÁN THAM KHẢO TRONG FILE ---\n${answerKeyHint.slice(0, availForKey)}\n\n`;
+    }
+  }
+  const prompt = (header + keyPart + bodyPart).slice(0, 3950);
+
+  const personalKey = (localStorage.getItem(STORAGE_KEYS.AI_KEY) || '').trim();
+  const model = 'gemini-3.5-flash-lite';
+  let rawReply = '';
+
+  if (!personalKey && location.protocol.startsWith('http')) {
+    const resp = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: prompt, history: [], model })
+    });
+    const ct = resp.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) {
+      throw new Error(resp.status === 504 ? 'Quá thời gian chờ (504) từ Vercel.' : `Lỗi máy chủ HTTP ${resp.status}`);
+    }
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data?.error || `HTTP ${resp.status}`);
+    rawReply = data.reply || '';
+  } else if (personalKey) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(personalKey)}`;
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }]
+      })
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data?.error?.message || `HTTP ${resp.status}`);
+    rawReply = data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
+  } else {
+    throw new Error('Chưa có Gemini API Key và chưa chạy trên máy chủ Vercel.');
+  }
+
+  // Parse JSON array robustly (supports direct JSON, markdown fenced array, or single object fallback)
+  const cleanedReply = rawReply.replace(/```json\s*/gi, '').replace(/```/g, '').trim();
+  let parsed = null;
+  try {
+    const direct = JSON.parse(cleanedReply);
+    parsed = Array.isArray(direct) ? direct : (direct && typeof direct === 'object' ? [direct] : null);
+  } catch (e) {
+    const arrMatch = cleanedReply.match(/\[[\s\S]*\]/);
+    if (arrMatch) {
+      parsed = JSON.parse(arrMatch[0]);
+    } else {
+      const objMatch = cleanedReply.match(/\{[\s\S]*\}/);
+      if (objMatch) parsed = [JSON.parse(objMatch[0])];
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error('AI không trả về đúng định dạng mảng JSON ở đoạn này.');
+  }
+
+  const valid = [];
+  for (const item of parsed) {
+    if (!item || typeof item.text !== 'string' || !item.text.trim()) continue;
+    if (!Array.isArray(item.options) || item.options.length < 2) continue;
+    const cleanOpts = item.options
+      .map(o => {
+        if (typeof o === 'string') return { text: stripWordClueTags(o).replace(/^[A-F][\.\):]\s+/i, '').trim(), explain: '' };
+        return {
+          text: stripWordClueTags(o?.text || '').replace(/^[A-F][\.\):]\s+/i, '').trim(),
+          explain: stripWordClueTags(o?.explain || '')
+        };
+      })
+      .filter(o => o.text);
+    if (cleanOpts.length < 2) continue;
+
+    let corr = Array.isArray(item.correct) ? item.correct : [item.correct];
+    corr = corr
+      .map(c => {
+        if (typeof c === 'string') {
+          const idx = LETTERS.indexOf(c.trim().toUpperCase());
+          return idx >= 0 ? idx : parseInt(c, 10);
+        }
+        return Number(c);
+      })
+      .filter(n => Number.isInteger(n) && n >= 0 && n < cleanOpts.length);
+    if (corr.length === 0) corr = [0];
+
+    const cleanText = stripWordClueTags(item.text).replace(/^(?:câu|cau)\s*\d+\s*[:\.\-\)]*\s*/i, '').trim();
+    const norm = normalizeQuestionText(cleanText);
+    const dupBankId = findDuplicateQuestionId(cleanText);
+    let duplicateLabel = '';
+    if (dupBankId !== null) {
+      duplicateLabel = `Trùng mã #${dupBankId}`;
+    } else if (seenInFile && norm.length >= 12 && seenInFile.has(norm)) {
+      duplicateLabel = 'Lặp trong cùng file';
+    }
+    if (seenInFile && norm.length >= 12) seenInFile.add(norm);
+
+    valid.push({
+      selected: !(DOC_IMPORT.skipDuplicates && Boolean(duplicateLabel)),
+      text: cleanText,
+      options: cleanOpts,
+      correct: Array.from(new Set(corr)).sort((a, b) => a - b),
+      note: stripWordClueTags(item.note || ''),
+      answerSource: item.answerSource === 'file' ? 'file' : 'ai',
+      duplicateLabel
+    });
+  }
+  return valid;
+}
+
+function openDocImportModal() {
+  DOC_IMPORT.modalOpen = true;
+  if (!DOC_IMPORT.targetTopic || (DOC_IMPORT.targetTopic !== '__NEW__' && !STATE.topics.some(t => t.id === DOC_IMPORT.targetTopic))) {
+    DOC_IMPORT.targetTopic = STATE.topics[STATE.topics.length - 1]?.id || 't1';
+  }
+  DOC_IMPORT.errorMsg = '';
+  if (!DOC_IMPORT.running) {
+    DOC_IMPORT.progressText = '';
+    DOC_IMPORT.progressPct = 0;
+  }
+  renderDocImportModal();
+}
+
+function syncDocImportDOM() {
+  const txt = document.getElementById('di-raw-text');
+  const topicSel = document.getElementById('di-topic');
+  const newTopic = document.getElementById('di-new-topic');
+  const chkExp = document.getElementById('di-with-explain');
+  const chkDup = document.getElementById('di-skip-dup');
+  if (txt) DOC_IMPORT.rawText = txt.value;
+  if (topicSel) DOC_IMPORT.targetTopic = topicSel.value;
+  if (newTopic) DOC_IMPORT.newTopicName = newTopic.value;
+  if (chkExp) DOC_IMPORT.withExplain = chkExp.checked;
+  if (chkDup) DOC_IMPORT.skipDuplicates = chkDup.checked;
+}
+
+function handleDocRawTextInput(val) {
+  DOC_IMPORT.rawText = val;
+  const counter = document.getElementById('di-char-count');
+  if (counter) counter.textContent = `${val.length.toLocaleString('vi-VN')} ký tự`;
+}
+
+async function handleDocFileSelected(event) {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file) return;
+  syncDocImportDOM();
+
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.doc')) {
+    DOC_IMPORT.errorMsg = '⚠️ Trình duyệt chỉ đọc trực tiếp định dạng Word mới (.docx) hoặc .txt/.md. Với tệp .doc cũ, bạn hãy mở bằng Word / Google Docs chọn "Lưu dưới dạng .docx", hoặc bấm Ctrl+A → Ctrl+C rồi dán thẳng vào ô bên dưới!';
+    renderDocImportModal();
+    return;
+  }
+
+  DOC_IMPORT.fileName = file.name;
+  DOC_IMPORT.errorMsg = '';
+  DOC_IMPORT.results = [];
+  try {
+    if (lower.endsWith('.docx')) {
+      DOC_IMPORT.rawText = await extractTextFromDocxFile(file);
+    } else {
+      DOC_IMPORT.rawText = (await file.text()).trim();
+    }
+    if (!DOC_IMPORT.rawText) {
+      DOC_IMPORT.errorMsg = '⚠️ Không đọc được chữ nào từ tệp này (có thể tệp chỉ chứa ảnh chụp bên trong).';
+    } else {
+      showToast(`📄 Đã đọc tệp "${file.name}" (${DOC_IMPORT.rawText.length.toLocaleString('vi-VN')} ký tự)!`);
+    }
+  } catch (err) {
+    DOC_IMPORT.errorMsg = '❌ ' + (err?.message || 'Không thể đọc tệp này.');
+  }
+  renderDocImportModal();
+}
+
+async function runDocAIExtract() {
+  syncDocImportDOM();
+  if (DOC_IMPORT.running) return;
+  if (!DOC_IMPORT.rawText.trim()) {
+    showToast('⚠️ Hãy chọn file .docx hoặc dán nội dung câu hỏi vào ô trước!');
+    return;
+  }
+
+  const { chunks, answerKeyHint } = splitDocTextIntoChunks(DOC_IMPORT.rawText, 1900);
+  if (chunks.length === 0) {
+    showToast('⚠️ Nội dung quá ngắn hoặc trống!');
+    return;
+  }
+
+  DOC_IMPORT.running = true;
+  DOC_IMPORT.aborted = false;
+  DOC_IMPORT.errorMsg = '';
+  DOC_IMPORT.results = [];
+  DOC_IMPORT.progressPct = 5;
+  DOC_IMPORT.progressText = `Đang chuẩn bị tách ${chunks.length} phần...`;
+  renderDocImportModal();
+
+  const seenInFile = new Set();
+  let failedChunks = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    if (DOC_IMPORT.aborted) break;
+    DOC_IMPORT.progressPct = Math.round((i / chunks.length) * 100);
+    DOC_IMPORT.progressText = `⏳ AI đang đọc & nhận diện phần ${i + 1}/${chunks.length} (đã tách được ${DOC_IMPORT.results.length} câu)...`;
+    if (DOC_IMPORT.modalOpen) renderDocImportModal();
+
+    try {
+      const batch = await callAIForDocChunk(chunks[i], answerKeyHint, DOC_IMPORT.withExplain, seenInFile);
+      DOC_IMPORT.results.push(...batch);
+    } catch (err) {
+      failedChunks++;
+      DOC_IMPORT.errorMsg = `⚠️ Phần ${i + 1}/${chunks.length} gặp lỗi: ${err?.message || 'Lỗi mạng'}`;
+    }
+  }
+
+  DOC_IMPORT.running = false;
+  DOC_IMPORT.progressPct = 100;
+  if (DOC_IMPORT.aborted) {
+    DOC_IMPORT.progressText = `⏹️ Đã dừng — tách được ${DOC_IMPORT.results.length} câu.`;
+  } else {
+    DOC_IMPORT.progressText = `✅ Hoàn tất! AI đã nhận diện được ${DOC_IMPORT.results.length} câu hỏi${failedChunks ? ` (${failedChunks} phần lỗi)` : ''}.`;
+  }
+  if (DOC_IMPORT.modalOpen) renderDocImportModal();
+}
+
+function stopDocAIExtract() {
+  DOC_IMPORT.aborted = true;
+  showToast('⏹️ Đang dừng sau phần hiện tại...');
+}
+
+function toggleDocResultSelect(idx, checked) {
+  if (DOC_IMPORT.results[idx]) {
+    DOC_IMPORT.results[idx].selected = Boolean(checked);
+    renderDocImportModal();
+  }
+}
+
+function toggleDocResultAll(selectAll) {
+  DOC_IMPORT.results.forEach(r => { r.selected = Boolean(selectAll); });
+  renderDocImportModal();
+}
+
+function toggleDocResultCorrect(qIdx, optIdx, multiToggle = false) {
+  const item = DOC_IMPORT.results[qIdx];
+  if (!item) return;
+  const pos = item.correct.indexOf(optIdx);
+  if (multiToggle) {
+    if (pos >= 0) {
+      if (item.correct.length > 1) item.correct.splice(pos, 1);
+    } else {
+      item.correct = [...item.correct, optIdx].sort((a, b) => a - b);
+    }
+  } else {
+    if (pos >= 0 && item.correct.length > 1) {
+      item.correct.splice(pos, 1);
+    } else {
+      item.correct = [optIdx];
+    }
+  }
+  renderDocImportModal();
+}
+
+function removeDocResultItem(idx) {
+  DOC_IMPORT.results.splice(idx, 1);
+  renderDocImportModal();
+}
+
+function saveDocImportSelected() {
+  syncDocImportDOM();
+  const chosen = DOC_IMPORT.results.filter(r => r.selected);
+  if (chosen.length === 0) {
+    showToast('⚠️ Bạn chưa tick chọn câu hỏi nào để lưu!');
+    return;
+  }
+
+  let topicId = DOC_IMPORT.targetTopic;
+  if (topicId === '__NEW__') {
+    const newName = (DOC_IMPORT.newTopicName || '').trim();
+    if (!newName) {
+      showToast('⚠️ Hãy nhập tên cho chuyên đề mới!');
+      return;
+    }
+    topicId = `t_${Date.now()}`;
+    STATE.topics.push({
+      id: topicId,
+      name: newName,
+      short: newName.length > 32 ? newName.slice(0, 30) + '…' : newName,
+      desc: `Nhập tự động từ Word/AI (${chosen.length} câu)`
+    });
+  }
+
+  let nextId = STATE.questions.reduce((m, q) => Math.max(m, q.id), 0) + 1;
+  for (const item of chosen) {
+    STATE.questions.push({
+      id: nextId++,
+      topic: topicId,
+      text: item.text,
+      options: item.options.map(o => ({
+        text: o.text,
+        explain: o.explain || 'Chưa có lời giải thích chi tiết.'
+      })),
+      correct: item.correct,
+      note: item.note || ''
+    });
+  }
+
+  DOC_IMPORT.results = [];
+  DOC_IMPORT.rawText = '';
+  DOC_IMPORT.fileName = '';
+  DOC_IMPORT.newTopicName = '';
+  DOC_IMPORT.targetTopic = topicId;
+  saveBankData();
+  closeEditorModal();
+  render();
+  showToast(`🎉 Đã thêm thành công ${chosen.length} câu hỏi vào Ngân hàng!`);
+}
+
+function renderDocImportModal() {
+  // Capture current scroll positions so toggling checkboxes/answers never jumps back to top
+  const modalBox = document.getElementById('bank-editor-content');
+  const prevModalScroll = modalBox ? modalBox.scrollTop : 0;
+  const prevListEl = document.getElementById('di-preview-list');
+  const prevListScroll = prevListEl ? prevListEl.scrollTop : 0;
+
+  const selectedCount = DOC_IMPORT.results.filter(r => r.selected).length;
+  const dupCount = DOC_IMPORT.results.filter(r => Boolean(r.duplicateLabel)).length;
+
+  const previewHtml = DOC_IMPORT.results.length > 0 ? `
+    <div class="pt-3 border-t border-pink-200 dark:border-pink-900 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs font-extrabold text-pink-700 dark:text-pink-200">
+          📋 Xem trước kết quả AI tách (${selectedCount}/${DOC_IMPORT.results.length} câu được chọn${dupCount ? ` • ${dupCount} câu nghi trùng` : ''}):
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button type="button" onclick="toggleDocResultAll(true)" class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-pink-100 dark:bg-pink-950 text-pink-700 dark:text-pink-200">Chọn hết</button>
+          <button type="button" onclick="toggleDocResultAll(false)" class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-white dark:bg-[#1a0511] text-slate-600 dark:text-pink-300 border border-pink-200 dark:border-pink-800">Bỏ chọn</button>
+        </div>
+      </div>
+      <p class="text-[11px] text-slate-500 dark:text-pink-200/70">💡 Mẹo: Bấm vào <b>A / B / C / D</b> để đổi đáp án đúng (giữ phím <b>Shift</b> hoặc <b>Ctrl</b> khi bấm để chọn nhiều đáp án đúng).</p>
+
+      <div id="di-preview-list" class="max-h-[42vh] overflow-y-auto space-y-2.5 pr-1">
+        ${DOC_IMPORT.results.map((item, qIdx) => `
+          <div class="p-3 rounded-2xl border-2 ${item.selected ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/30 dark:bg-emerald-950/20' : 'border-pink-100 dark:border-pink-900/60 bg-white/50 dark:bg-[#1a0511]/50 opacity-70'} space-y-2">
+            <div class="flex items-start gap-2">
+              <input type="checkbox" ${item.selected ? 'checked' : ''} onchange="toggleDocResultSelect(${qIdx}, this.checked)" class="mt-1 w-4 h-4 accent-emerald-500 shrink-0" />
+              <div class="flex-1 min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5 mb-1">
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-pink-500 text-white">Câu ${qIdx + 1}</span>
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold ${item.answerSource === 'file' ? 'bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300' : 'bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300'}">
+                    ${item.answerSource === 'file' ? '📌 Đáp án từ file' : '🤖 AI tự giải'}
+                  </span>
+                  ${item.duplicateLabel ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300">⚠️ ${escapeHtml(item.duplicateLabel)}</span>` : ''}
+                </div>
+                <p class="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-pink-50 leading-snug">${escapeHtml(item.text)}</p>
+              </div>
+              <button type="button" onclick="removeDocResultItem(${qIdx})" title="Bỏ câu này" class="text-xs font-bold text-rose-500 hover:text-rose-700 px-1.5">✕</button>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pl-6">
+              ${item.options.map((opt, oIdx) => {
+                const isRight = item.correct.includes(oIdx);
+                return `
+                  <button type="button" onclick="toggleDocResultCorrect(${qIdx}, ${oIdx}, event.shiftKey || event.ctrlKey || event.metaKey)" title="Bấm để đặt làm đáp án đúng (Shift/Ctrl+Click cho nhiều đáp án)" class="text-left p-2 rounded-xl border text-[11px] transition flex items-start gap-1.5 ${isRight ? 'border-emerald-500 bg-emerald-100/75 dark:bg-emerald-950/60 font-bold text-emerald-900 dark:text-emerald-100' : 'border-pink-100 dark:border-pink-900 bg-white dark:bg-[#240818] text-slate-700 dark:text-pink-100/80 hover:border-pink-400'}">
+                    <span class="px-1.5 py-0.5 rounded text-[10px] font-black shrink-0 ${isRight ? 'bg-emerald-500 text-white' : 'bg-pink-100 dark:bg-pink-950 text-pink-700 dark:text-pink-200'}">${LETTERS[oIdx] || oIdx + 1}</span>
+                    <span class="leading-snug">${escapeHtml(opt.text)}${opt.explain ? `<span class="block text-[10px] font-normal opacity-80 mt-0.5">${escapeHtml(opt.explain)}</span>` : ''}</span>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+            ${item.note ? `<p class="pl-6 text-[11px] font-bold text-amber-700 dark:text-amber-300">📌 ${escapeHtml(item.note)}</p>` : ''}
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  ` : '';
+
+  openEditorModal(`
+    <div class="flex items-center justify-between mb-3">
+      <div>
+        <h3 class="font-display font-black text-lg text-pink-700 dark:text-pink-200">📄 Nhập câu hỏi từ file Word (.docx) bằng AI</h3>
+        <p class="text-[11px] font-semibold text-slate-500 dark:text-pink-200/75">Tự động nhận diện câu hỏi, A/B/C/D, đáp án (kể cả tô màu đỏ / tô nền / in đậm / gạch chân trong Word) và viết giải thích!</p>
+      </div>
+      <button onclick="closeEditorModal()" class="w-8 h-8 rounded-full bg-pink-100 dark:bg-pink-950 text-pink-600 font-extrabold shrink-0">✕</button>
+    </div>
+
+    <div class="space-y-3.5">
+      <!-- Target Topic -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <div>
+          <label class="block text-xs font-extrabold text-pink-700 dark:text-pink-300 mb-1">Lưu vào chuyên đề:</label>
+          <select id="di-topic" onchange="syncDocImportDOM(); renderDocImportModal();" ${DOC_IMPORT.running ? 'disabled' : ''} class="w-full px-3 py-2 rounded-2xl border-2 border-pink-200 dark:border-pink-800 bg-white dark:bg-[#1a0511] text-xs font-bold">
+            ${STATE.topics.map(t => `<option value="${t.id}" ${DOC_IMPORT.targetTopic === t.id ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('')}
+            <option value="__NEW__" ${DOC_IMPORT.targetTopic === '__NEW__' ? 'selected' : ''}>➕ Tạo chuyên đề mới ngay...</option>
+          </select>
+        </div>
+        ${DOC_IMPORT.targetTopic === '__NEW__' ? `
+          <div>
+            <label class="block text-xs font-extrabold text-emerald-700 dark:text-emerald-300 mb-1">Tên chuyên đề mới:</label>
+            <input id="di-new-topic" type="text" value="${escapeHtml(DOC_IMPORT.newTopicName)}" placeholder="Ví dụ: 15. Đề ôn bổ sung..." class="w-full px-3 py-2 rounded-2xl border-2 border-emerald-300 dark:border-emerald-700 bg-white dark:bg-[#1a0511] text-xs font-bold" />
+          </div>
+        ` : `
+          <div class="flex flex-col justify-end gap-1.5 pb-1">
+            <label class="inline-flex items-center gap-2 text-xs font-bold cursor-pointer">
+              <input id="di-with-explain" type="checkbox" ${DOC_IMPORT.withExplain ? 'checked' : ''} ${DOC_IMPORT.running ? 'disabled' : ''} class="w-4 h-4 accent-fuchsia-500" />
+              <span>✨ AI tự viết giải thích A/B/C/D &amp; mẹo nhớ</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs font-bold cursor-pointer">
+              <input id="di-skip-dup" type="checkbox" ${DOC_IMPORT.skipDuplicates ? 'checked' : ''} ${DOC_IMPORT.running ? 'disabled' : ''} class="w-4 h-4 accent-pink-500" />
+              <span>🔍 Tự bỏ tick câu trùng với ngân hàng hiện tại</span>
+            </label>
+          </div>
+        `}
+      </div>
+
+      ${DOC_IMPORT.targetTopic === '__NEW__' ? `
+        <div class="flex flex-wrap gap-4">
+          <label class="inline-flex items-center gap-2 text-xs font-bold cursor-pointer">
+            <input id="di-with-explain" type="checkbox" ${DOC_IMPORT.withExplain ? 'checked' : ''} ${DOC_IMPORT.running ? 'disabled' : ''} class="w-4 h-4 accent-fuchsia-500" />
+            <span>✨ AI tự viết giải thích A/B/C/D &amp; mẹo nhớ</span>
+          </label>
+          <label class="inline-flex items-center gap-2 text-xs font-bold cursor-pointer">
+            <input id="di-skip-dup" type="checkbox" ${DOC_IMPORT.skipDuplicates ? 'checked' : ''} ${DOC_IMPORT.running ? 'disabled' : ''} class="w-4 h-4 accent-pink-500" />
+            <span>🔍 Tự bỏ tick câu trùng với ngân hàng hiện tại</span>
+          </label>
+        </div>
+      ` : ''}
+
+      <!-- Upload .docx / .txt box -->
+      <div class="p-3 rounded-2xl bg-fuchsia-50/70 dark:bg-fuchsia-950/25 border-2 border-dashed border-fuchsia-300 dark:border-fuchsia-800 flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs">
+          <span class="font-extrabold text-fuchsia-700 dark:text-fuchsia-300">
+            ${DOC_IMPORT.fileName ? `📎 Đã nạp: ${escapeHtml(DOC_IMPORT.fileName)}` : '📂 Chọn tệp Word (.docx) hoặc văn bản (.txt, .md)'}
+          </span>
+          <p class="text-[11px] text-slate-500 dark:text-pink-200/70 mt-0.5">Nếu là tệp <code>.doc</code> cũ, hãy mở bằng Word/Google Docs lưu thành <code>.docx</code> hoặc copy dán vào khung dưới.</p>
+        </div>
+        <label class="px-3.5 py-2 rounded-full text-xs font-extrabold bg-fuchsia-500 hover:bg-fuchsia-600 text-white shadow-xs cursor-pointer transition shrink-0 ${DOC_IMPORT.running ? 'opacity-50 pointer-events-none' : ''}">
+          📁 Chọn file .docx / .txt
+          <input type="file" accept=".docx,.doc,.txt,.md" onchange="handleDocFileSelected(event)" class="hidden" />
+        </label>
+      </div>
+
+      <!-- Editable raw text preview -->
+      <div>
+        <div class="flex items-center justify-between mb-1">
+          <label class="text-xs font-extrabold text-pink-700 dark:text-pink-300">Nội dung trích xuất (hoặc dán thẳng từ Word / Google Docs):</label>
+          <span id="di-char-count" class="text-[11px] font-bold text-slate-500 dark:text-pink-200/70">${DOC_IMPORT.rawText.length.toLocaleString('vi-VN')} ký tự</span>
+        </div>
+        <textarea id="di-raw-text" rows="5" ${DOC_IMPORT.running ? 'readonly' : ''} oninput="handleDocRawTextInput(this.value)" placeholder="Ví dụ:&#10;Câu 1: Thành phần nào sau đây...?&#10;A. ...&#10;B. ...&#10;Đáp án: B" class="w-full px-3.5 py-2 rounded-2xl border-2 border-pink-200 dark:border-pink-800 bg-white dark:bg-[#1a0511] text-xs font-semibold focus:outline-none focus:border-pink-500">${escapeHtml(DOC_IMPORT.rawText)}</textarea>
+      </div>
+
+      ${DOC_IMPORT.errorMsg ? `<div class="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-200">${escapeHtml(DOC_IMPORT.errorMsg)}</div>` : ''}
+
+      ${DOC_IMPORT.progressText ? `
+        <div class="p-3 rounded-2xl bg-pink-50 dark:bg-pink-950/50 border border-pink-200 dark:border-pink-800 space-y-1.5">
+          <div class="flex items-center justify-between text-xs font-extrabold text-pink-700 dark:text-pink-200">
+            <span>${escapeHtml(DOC_IMPORT.progressText)}</span>
+            <span>${DOC_IMPORT.progressPct}%</span>
+          </div>
+          <div class="w-full h-2 rounded-full bg-white dark:bg-[#1a0511] overflow-hidden">
+            <div class="h-full bg-gradient-to-r from-fuchsia-500 to-pink-500 transition-all duration-300" style="width:${DOC_IMPORT.progressPct}%"></div>
+          </div>
+        </div>
+      ` : ''}
+
+      <!-- Action Buttons -->
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <div class="flex flex-wrap gap-2">
+          ${DOC_IMPORT.running ? `
+            <button type="button" onclick="stopDocAIExtract()" class="px-4 py-2 rounded-full text-xs font-extrabold bg-rose-500 hover:bg-rose-600 text-white shadow-xs transition">⏹️ Dừng phân tích</button>
+          ` : `
+            <button type="button" onclick="runDocAIExtract()" class="px-5 py-2 rounded-full text-xs font-extrabold bg-gradient-to-r from-fuchsia-500 to-purple-500 hover:from-fuchsia-600 hover:to-purple-600 text-white shadow-kawaii-sm transition">
+              ✨ AI nhận diện câu hỏi &amp; đáp án
+            </button>
+          `}
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" onclick="closeEditorModal()" class="px-4 py-2 rounded-full text-xs font-bold bg-pink-50 dark:bg-pink-950 text-pink-700 dark:text-pink-200 border border-pink-200 dark:border-pink-800">Đóng</button>
+          ${selectedCount > 0 && !DOC_IMPORT.running ? `
+            <button type="button" onclick="saveDocImportSelected()" class="px-5 py-2 rounded-full text-xs font-black bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white shadow-md transition">
+              💾 Lưu ${selectedCount} câu vào Ngân hàng &amp; Firebase
+            </button>
+          ` : ''}
+        </div>
+      </div>
+
+      ${previewHtml}
+    </div>
+  `);
+
+  // Restore scroll positions cleanly
+  if (modalBox) modalBox.scrollTop = prevModalScroll;
+  const newListEl = document.getElementById('di-preview-list');
+  if (newListEl) newListEl.scrollTop = prevListScroll;
 }
 
 function confirmDeleteQuestion(qId) {
