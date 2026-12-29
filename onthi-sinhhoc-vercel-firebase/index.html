@@ -2331,7 +2331,103 @@ function renderQuestionEditorModal() {
     </div>
   `);
 }
+async function autoExplainQuestionWithAI() {
+  syncQuestionDraftFromDOM();
+  const d = editingQuestionDraft;
+  if (!d || !d.text.trim()) {
+    showToast('⚠️ Hãy nhập nội dung câu hỏi trước!');
+    return;
+  }
+  if (d.options.some(o => !o.text.trim())) {
+    showToast('⚠️ Hãy nhập đủ nội dung các phương án A/B/C/D trước!');
+    return;
+  }
+  if (d.correct.length === 0) {
+    showToast('⚠️ Hãy tick chọn ít nhất 1 đáp án đúng trước!');
+    return;
+  }
 
+  const btn = document.getElementById('btn-ai-auto-explain');
+  const oldLabel = btn ? btn.innerHTML : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '⏳ AI đang viết giải thích...';
+  }
+
+  const optionsList = d.options
+    .map((o, i) => `${LETTERS[i] || i + 1}. ${o.text.trim()}`)
+    .join('\n');
+  const correctLabels = d.correct.map(i => LETTERS[i] || i + 1).join(', ');
+
+  const prompt =
+    `Bạn là giảng viên Sinh học - Di truyền Y học. Hãy giải thích câu hỏi trắc nghiệm sau:\n` +
+    `Câu hỏi: "${d.text.trim()}"\n` +
+    `Các phương án:\n${optionsList}\n` +
+    `Đáp án đúng đã chọn: ${correctLabels}\n\n` +
+    `YÊU CẦU BẮT BUỘC: Chỉ trả về DUY NHẤT một khối JSON hợp lệ (không giải thích thêm bên ngoài) theo đúng cấu trúc:\n` +
+    `{\n` +
+    `  "explanations": [\n` +
+    `    "Đúng/Sai: giải thích ngắn gọn rõ ràng cho phương án thứ 1",\n` +
+    `    "... (đủ đúng ${d.options.length} phần tử theo đúng thứ tự phương án từ trên xuống)"\n` +
+    `  ],\n` +
+    `  "note": "Tóm tắt mẹo nhớ nhanh hoặc kiến thức cốt lõi trong 1-2 câu ngắn gọn"\n` +
+    `}`;
+
+  const personalKey = (localStorage.getItem(STORAGE_KEYS.AI_KEY) || '').trim();
+  const model = 'gemini-3.5-flash-lite';
+
+  try {
+    let rawReply = '';
+    if (!personalKey && location.protocol.startsWith('http')) {
+      const resp = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: prompt, history: [], model })
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || `HTTP ${resp.status}`);
+      rawReply = data.reply || '';
+    } else if (personalKey) {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(personalKey)}`;
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }]
+        })
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error?.message || `HTTP ${resp.status}`);
+      rawReply = data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
+    } else {
+      throw new Error('Chưa có Gemini API Key và chưa chạy trên Vercel.');
+    }
+
+    const jsonMatch = rawReply.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) throw new Error('AI chưa trả về đúng định dạng JSON, bạn bấm thử lại nhé.');
+    const parsed = JSON.parse(jsonMatch[0]);
+
+    if (Array.isArray(parsed.explanations)) {
+      d.options.forEach((opt, idx) => {
+        if (typeof parsed.explanations[idx] === 'string' && parsed.explanations[idx].trim()) {
+          opt.explain = parsed.explanations[idx].trim();
+        }
+      });
+    }
+    if (typeof parsed.note === 'string' && parsed.note.trim()) {
+      d.note = parsed.note.trim();
+    }
+
+    renderQuestionEditorModal();
+    showToast('✨ AI đã tự điền xong giải thích cho mọi đáp án & ghi chú!');
+  } catch (err) {
+    showToast('❌ Lỗi AI tự giải thích: ' + (err?.message || 'Thử lại sau'));
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = oldLabel;
+    }
+  }
+}
 function saveQuestionDraft() {
   syncQuestionDraftFromDOM();
   const d = editingQuestionDraft;
