@@ -1,0 +1,8 @@
+{
+  "name": "onthi-sinhhoc-ditruyen-aot",
+  "version": "2.0.0",
+  "description": "Web on thi 252 cau Sinh hoc - Di truyen (Chibi AOT Pink) tich hop Firebase Firestore + Vercel Serverless AI",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

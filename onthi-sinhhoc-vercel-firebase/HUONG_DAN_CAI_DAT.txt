@@ -1,0 +1,43 @@
+HƯỚNG DẪN TRIỂN KHAI WEB ÔN THI 252 CÂU (FIREBASE + VERCEL)
+=============================================================
+
+Cấu trúc dự án đã dựng sẵn đầy đủ:
+- index.html         : Giao diện web ôn thi 252 câu (Chibi AOT Hồng Phấn) + đồng bộ Firebase + gọi /api/chat
+- firebase-config.js : Nơi dán mã cấu hình Firebase của bạn
+- api/chat.js        : Hàm máy chủ Vercel giúp giấu GEMINI_API_KEY để cả lớp hỏi AI không cần nhập Key
+- firestore.rules    : Quy tắc bảo mật dán vào Firebase (cả lớp đọc được, chỉ mã "Decuong" sửa được)
+- vercel.json        : Cấu hình chạy Serverless Function trên Vercel
+- package.json       : Thông tin dự án (không cần cài npm package, deploy siêu nhanh)
+
+-------------------------------------------------------------
+PHẦN 1: CÀI ĐẶT FIREBASE (ĐỂ BẠN SỬA CÂU HỎI LÀ CẢ LỚP TỰ CẬP NHẬT)
+-------------------------------------------------------------
+1. Truy cập https://console.firebase.google.com/ -> bấm "Add project" (Thêm dự án) -> đặt tên (vd: onthi-sinhhoc) -> tạo dự án (có thể tắt Google Analytics cho nhanh).
+2. Ở menu trái: chọn Build -> Firestore Database -> Create database -> chọn khu vực gần Việt Nam (vd: asia-southeast1 - Singapore) -> chọn chế độ nào cũng được -> Create.
+3. Chuyển sang tab "Rules" (Quy tắc) của Firestore Database:
+   - Xóa hết nội dung mặc định và dán toàn bộ nội dung trong tệp "firestore.rules" vào -> bấm "Publish" (Xuất bản).
+4. Lấy mã cấu hình Web:
+   - Bấm biểu tượng bánh răng (Project settings) ở góc trên trái -> kéo xuống mục "Your apps" -> bấm biểu tượng Web (</>) -> đặt tên app (vd: web-onthi) -> Register app.
+   - Sao chép 6 dòng bên trong firebaseConfig (apiKey, authDomain, projectId, storageBucket, messagingSenderId, appId) và dán vào tệp "firebase-config.js" của thư mục này -> Lưu lại.
+
+-------------------------------------------------------------
+PHẦN 2: ĐĂNG LÊN VERCEL (CẢ LỚP DÙNG CHUNG GIA SƯ AI KHÔNG CẦN NHẬP KEY)
+-------------------------------------------------------------
+1. Tạo 1 repository mới trên GitHub (https://github.com/new), tải TOÀN BỘ các tệp và thư mục "api" (trong file zip đã giải nén, sau khi đã dán firebase-config.js) lên GitHub.
+   (Lưu ý: nhớ giữ đúng cấu trúc có thư mục api/chat.js bên cạnh index.html).
+2. Truy cập https://vercel.com -> đăng nhập bằng tài khoản GitHub -> bấm "Add New..." -> "Project" -> chọn repository vừa tạo -> bấm "Import".
+3. Ở mục "Environment Variables" (Biến môi trường) TRƯỚC khi bấm Deploy:
+   - Key   : GEMINI_API_KEY
+   - Value : Dán mã AIza... lấy miễn phí từ https://aistudio.google.com/app/apikey
+   - Bấm "Add".
+4. Bấm "Deploy" và chờ khoảng 30 giây -> Vercel cấp cho bạn link web chính thức (dạng https://ten-du-an.vercel.app)!
+
+-------------------------------------------------------------
+PHẦN 3: KÍCH HOẠT DỮ LIỆU LẦN ĐẦU & KIỂM TRA
+-------------------------------------------------------------
+1. Mở đường link Vercel vừa tạo:
+   - Bấm nút "✨ Gia sư AI" -> thấy dòng "☁️ Kết nối máy chủ Vercel • Miễn nhập Key" và thử gõ "Xin chào" -> AI trả lời ngay là xong phần Vercel!
+2. Đẩy bộ 252 câu lên đám mây Firebase lần đầu:
+   - Bấm nút ổ khóa nhỏ ở góc dưới bên trái màn hình -> nhập mã key: Decuong
+   - Trong thanh trạng thái Firebase phía trên, bấm nút "☁️ Đẩy 252 câu lên Firebase".
+   - Từ giờ trở đi, mỗi khi bạn sửa đáp án, thêm câu mới hay đổi chuyên đề trong mục "Decuong", mọi thiết bị của cả lớp sẽ TỰ ĐỘNG cập nhật ngay lập tức!

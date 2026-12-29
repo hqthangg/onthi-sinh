@@ -1,0 +1,11 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Toàn bộ lớp được phép ĐỌC ngân hàng câu hỏi mới nhất
+    // Chỉ cho phép GHI khi gửi kèm đúng mã quản trị "Decuong"
+    match /quiz_bank/main {
+      allow read: if true;
+      allow write: if request.resource.data.adminKey == "Decuong";
+    }
+  }
+}
