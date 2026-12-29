@@ -239,7 +239,7 @@
       <div class="flex items-center justify-between gap-2 pt-1">
         <label for="ai-model-select" class="text-[11px] font-bold text-pink-700 dark:text-pink-300">Mô hình Gemini:</label>
         <select id="ai-model-select" onchange="saveAIModel()" class="px-2.5 py-1 rounded-full text-xs font-bold bg-white dark:bg-[#2a0a1d] border border-pink-300 dark:border-pink-800 text-pink-700 dark:text-pink-200 focus:outline-none">
-          <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Siêu nhanh)</option>
+          <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Siêu nhanh • Khuyên dùng)</option>
           <option value="gemini-3.5-flash">gemini-3.5-flash (Thông minh hơn)</option>
         </select>
       </div>
@@ -265,6 +265,15 @@
   <!-- QUESTION / TOPIC EDITOR MODAL (Used inside unlocked Question Bank) -->
   <div id="bank-editor-modal" class="fixed inset-0 z-[65] hidden items-center justify-center bg-black/55 backdrop-blur-sm p-3 sm:p-5">
     <div id="bank-editor-content" class="bg-white dark:bg-[#280a1c] border-2 border-pink-300 dark:border-pink-800 rounded-3xl max-w-3xl w-full max-h-[90vh] overflow-y-auto p-5 sm:p-6 shadow-2xl"></div>
+  </div>
+
+  <!-- FULLSCREEN IMAGE LIGHTBOX MODAL -->
+  <div id="image-lightbox-modal" onclick="closeImageLightbox()" class="fixed inset-0 z-[80] hidden items-center justify-center bg-black/80 backdrop-blur-sm p-4 cursor-zoom-out">
+    <div onclick="event.stopPropagation()" class="relative max-w-5xl w-full flex flex-col items-center">
+      <button onclick="closeImageLightbox()" class="self-end mb-2 px-3.5 py-1.5 rounded-full bg-white/95 hover:bg-pink-500 text-pink-700 hover:text-white font-extrabold text-xs shadow-lg transition">✕ Đóng ảnh</button>
+      <img id="image-lightbox-img" src="" alt="Phóng to hình ảnh" class="max-h-[82vh] max-w-full rounded-2xl border-2 border-pink-300 bg-white shadow-2xl object-contain" />
+      <p id="image-lightbox-caption" class="mt-2 text-xs font-bold text-pink-100 text-center"></p>
+    </div>
   </div>
 
 <script>
@@ -625,12 +634,17 @@ async function pushBankToFirebase(silent = false) {
   if (STATE.view === 'bank') render();
   try {
     const nowIso = new Date().toISOString();
-    await FIRESTORE_DB.collection('quiz_bank').doc('main').set({
+    const payload = {
       topics: STATE.topics,
       questions: STATE.questions,
       updatedAt: nowIso,
       adminKey: STATE.bank.enteredKey || BANK_SECRET_KEY
-    });
+    };
+    const estBytes = new Blob([JSON.stringify(payload)]).size;
+    if (estBytes > 990000) {
+      throw new Error(`Dữ liệu đã đạt ${Math.round(estBytes / 1024)} KB (vượt giới hạn 1.000 KB của 1 bản ghi Firebase). Hãy xóa bớt ảnh tải trực tiếp hoặc chuyển sang dán link ảnh / thư mục ./images/ trên GitHub!`);
+    }
+    await FIRESTORE_DB.collection('quiz_bank').doc('main').set(payload);
     STATE.cloud.status = 'synced';
     STATE.cloud.lastSynced = formatSyncTime(nowIso);
     STATE.cloud.errorMsg = '';
@@ -711,11 +725,98 @@ function isPinnedLastOption(text) {
  * - Shuffles ONLY inside this single question (never borrows options from other questions).
  * - Keeps "A và B" / "Tất cả đều đúng" logically accurate by remapping referenced letters dynamically!
  */
+function getSafeImageSrc(src) {
+  const s = String(src || '').trim();
+  if (!s) return '';
+  if (/^(https?:\/\/|\/|\.\/|data:image\/)/i.test(s)) return s;
+  return '';
+}
+
+function openImageLightbox(src, caption = '') {
+  const safe = getSafeImageSrc(src);
+  if (!safe) return;
+  const modal = document.getElementById('image-lightbox-modal');
+  const img = document.getElementById('image-lightbox-img');
+  const cap = document.getElementById('image-lightbox-caption');
+  if (img) img.src = safe;
+  if (cap) cap.textContent = caption || '';
+  if (modal) {
+    modal.classList.remove('hidden');
+    modal.classList.add('flex');
+  }
+}
+
+function closeImageLightbox() {
+  const modal = document.getElementById('image-lightbox-modal');
+  if (modal) {
+    modal.classList.add('hidden');
+    modal.classList.remove('flex');
+  }
+}
+
+function getBankSizeKB() {
+  try {
+    const bytes = new Blob([JSON.stringify({ topics: STATE.topics, questions: STATE.questions })]).size;
+    return Math.round(bytes / 1024);
+  } catch (e) {
+    return 0;
+  }
+}
+
+function questionHasImage(q) {
+  if (!q) return false;
+  if (q.image && String(q.image).trim()) return true;
+  return Array.isArray(q.options) && q.options.some(o => o && o.image && String(o.image).trim());
+}
+
+function compressImageFile(file, maxSide = 720, quality = 0.78) {
+  return new Promise((resolve, reject) => {
+    if (!file || !file.type.startsWith('image/')) {
+      reject(new Error('Tệp được chọn không phải là hình ảnh.'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Không thể đọc tệp hình ảnh.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Hình ảnh bị lỗi hoặc không được trình duyệt hỗ trợ.'));
+      img.onload = () => {
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        if (w > maxSide || h > maxSide) {
+          if (w >= h) {
+            h = Math.round((h * maxSide) / w);
+            w = maxSide;
+          } else {
+            w = Math.round((w * maxSide) / h);
+            h = maxSide;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        let dataUrl = canvas.toDataURL('image/webp', quality);
+        if (!dataUrl.startsWith('data:image/webp')) {
+          dataUrl = canvas.toDataURL('image/jpeg', quality);
+        }
+        resolve(dataUrl);
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 function buildOptionDisplay(question, shouldShuffle) {
   const indexed = question.options.map((opt, idx) => ({
     origIdx: idx,
-    rawText: opt.text,
-    explain: opt.explain
+    rawText: opt.text || '',
+    explain: opt.explain || '',
+    image: opt.image || ''
   }));
 
   let ordered;
@@ -759,7 +860,8 @@ function buildOptionDisplay(question, shouldShuffle) {
       origIdx: item.origIdx,
       letter: LETTERS[displayIdx] || String(displayIdx + 1),
       text: displayText,
-      explain: item.explain
+      explain: item.explain,
+      image: item.image || ''
     };
   });
 }
@@ -1419,14 +1521,21 @@ function renderQuestionCard(item, idx, showReveal) {
       badgeClass = 'bg-pink-500 text-white';
     }
 
+    const optImgSrc = getSafeImageSrc(opt.image);
     return `
       <button type="button" onclick="selectOption(${q.id}, ${opt.origIdx})" ${isRevealed ? 'disabled' : ''} class="w-full text-left p-3 sm:p-3.5 rounded-2xl border-2 transition-all flex items-start gap-3 ${btnClass} ${isRevealed ? 'cursor-default' : 'cursor-pointer active:scale-[0.995]'}">
         <span class="w-7 h-7 rounded-xl flex items-center justify-center font-extrabold text-xs shrink-0 ${badgeClass}">
           ${opt.letter}
         </span>
-        <span class="text-sm sm:text-[15px] font-semibold text-slate-800 dark:text-pink-50 leading-snug pt-0.5 flex-1">
-          ${escapeHtml(opt.text)}
-        </span>
+        <div class="flex-1 min-w-0">
+          ${opt.text ? `<span class="block text-sm sm:text-[15px] font-semibold text-slate-800 dark:text-pink-50 leading-snug pt-0.5">${escapeHtml(opt.text)}</span>` : ''}
+          ${optImgSrc ? `
+            <div class="mt-2 relative inline-block group/img">
+              <img src="${escapeHtml(optImgSrc)}" alt="Hình minh họa đáp án ${opt.letter}" loading="lazy" class="max-h-44 max-w-full rounded-xl border border-pink-200 dark:border-pink-800 bg-white object-contain shadow-xs" />
+              <span role="button" tabindex="0" onclick="event.stopPropagation(); openImageLightbox(this.previousElementSibling.src, 'Đáp án ${opt.letter}')" title="Phóng to ảnh" class="absolute top-1.5 right-1.5 px-2 py-0.5 rounded-full bg-black/65 hover:bg-pink-600 text-white text-[11px] font-bold cursor-zoom-in transition">🔍</span>
+            </div>
+          ` : ''}
+        </div>
         ${statusIcon}
       </button>
     `;
@@ -1475,6 +1584,12 @@ function renderQuestionCard(item, idx, showReveal) {
       <h3 class="text-base sm:text-[17px] font-extrabold text-slate-900 dark:text-pink-50 leading-relaxed mb-4">
         ${escapeHtml(q.text)}
       </h3>
+      ${getSafeImageSrc(q.image) ? `
+        <div class="mb-4 flex flex-col items-center">
+          <img src="${escapeHtml(getSafeImageSrc(q.image))}" alt="Hình minh họa câu #${q.id}" loading="lazy" onclick="openImageLightbox(this.src, 'Hình minh họa câu #${q.id}')" class="max-h-72 max-w-full rounded-2xl border-2 border-pink-200 dark:border-pink-800 bg-white object-contain shadow-kawaii-sm cursor-zoom-in hover:opacity-95 transition" />
+          <span class="mt-1 text-[11px] font-bold text-pink-500/80 dark:text-pink-300/75">🔍 Bấm vào hình để phóng to</span>
+        </div>
+      ` : ''}
 
       <div class="space-y-2.5">
         ${optionsHtml}
@@ -1767,9 +1882,14 @@ function renderResultItemCard(entry) {
           <span class="w-6 h-6 rounded-lg flex items-center justify-center text-xs font-black shrink-0 ${badgeCls}">${opt.letter}</span>
           <div class="flex-1 min-w-0">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="text-sm font-extrabold text-slate-900 dark:text-pink-50">${escapeHtml(opt.text)}</span>
+              ${opt.text ? `<span class="text-sm font-extrabold text-slate-900 dark:text-pink-50">${escapeHtml(opt.text)}</span>` : `<span class="text-xs font-bold italic text-pink-600 dark:text-pink-300">[Phương án hình ảnh]</span>`}
               ${tagHtml}
             </div>
+            ${getSafeImageSrc(opt.image) ? `
+              <div class="mt-2">
+                <img src="${escapeHtml(getSafeImageSrc(opt.image))}" alt="Ảnh đáp án ${opt.letter}" loading="lazy" onclick="openImageLightbox(this.src, 'Đáp án ${opt.letter} - Câu #${q.id}')" class="max-h-40 max-w-full rounded-xl border border-pink-200 dark:border-pink-800 bg-white object-contain cursor-zoom-in shadow-xs" />
+              </div>
+            ` : ''}
             <p class="mt-1 text-xs sm:text-[13px] leading-relaxed ${isRight ? 'text-emerald-800 dark:text-emerald-200 font-bold' : 'text-slate-600 dark:text-pink-200/80'}">
               ${escapeHtml(opt.explain)}
             </p>
@@ -1795,6 +1915,11 @@ function renderResultItemCard(entry) {
 
       <p class="text-[11px] font-bold text-pink-500/80 dark:text-pink-300/75 mb-1">${escapeHtml(topicName)}</p>
       <h3 class="text-base font-extrabold text-slate-900 dark:text-pink-50 leading-relaxed mb-4">${escapeHtml(q.text)}</h3>
+      ${getSafeImageSrc(q.image) ? `
+        <div class="mb-4 flex flex-col items-center">
+          <img src="${escapeHtml(getSafeImageSrc(q.image))}" alt="Hình minh họa câu #${q.id}" loading="lazy" onclick="openImageLightbox(this.src, 'Hình minh họa câu #${q.id}')" class="max-h-72 max-w-full rounded-2xl border-2 border-pink-200 dark:border-pink-800 bg-white object-contain shadow-xs cursor-zoom-in" />
+        </div>
+      ` : ''}
 
       <div class="space-y-2.5">${optsHtml}</div>
 
@@ -2046,6 +2171,7 @@ function renderBank() {
     if (STATE.bank.topicFilter !== 'all' && q.topic !== STATE.bank.topicFilter) return false;
     if (STATE.bank.specialFilter === 'multi' && q.correct.length <= 1) return false;
     if (STATE.bank.specialFilter === 'note' && !(q.note && q.note.trim())) return false;
+    if (STATE.bank.specialFilter === 'image' && !questionHasImage(q)) return false;
     if (s) {
       const idMatch = (`#${q.id}` === s) || (String(q.id) === s);
       const textMatch = q.text.toLowerCase().includes(s) || q.options.some(o => o.text.toLowerCase().includes(s));
@@ -2067,6 +2193,7 @@ function renderBank() {
           <option value="all" ${STATE.bank.specialFilter === 'all' ? 'selected' : ''}>Mọi loại câu</option>
           <option value="multi" ${STATE.bank.specialFilter === 'multi' ? 'selected' : ''}>Nhiều đáp án đúng</option>
           <option value="note" ${STATE.bank.specialFilter === 'note' ? 'selected' : ''}>Có ghi chú lưu ý</option>
+          <option value="image" ${STATE.bank.specialFilter === 'image' ? 'selected' : ''}>🖼️ Có hình ảnh</option>
         </select>
         <button onclick="openQuestionEditor(null)" class="px-4 py-2 rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white text-xs font-extrabold shadow-xs transition">
           ➕ Thêm câu hỏi mới
@@ -2086,6 +2213,7 @@ function renderBank() {
                   <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-pink-100 dark:bg-pink-950 text-pink-700 dark:text-pink-200">${escapeHtml(getTopicById(q.topic).short)}</span>
                   <span class="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300">Đáp án: ${correctText}</span>
                   ${q.note ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300">📌 Ghi chú</span>` : ''}
+                  ${questionHasImage(q) ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300">🖼️ Có ảnh</span>` : ''}
                 </div>
                 <p class="text-sm font-bold text-slate-800 dark:text-pink-50 leading-snug">${escapeHtml(q.text)}</p>
               </div>
@@ -2168,6 +2296,7 @@ function renderBank() {
             }
           </span>
           ${STATE.cloud.lastSynced ? `<span class="text-slate-500 dark:text-pink-200/70 font-semibold">Cập nhật: ${escapeHtml(STATE.cloud.lastSynced)}</span>` : ''}
+          <span class="px-2 py-0.5 rounded-full text-[11px] font-bold ${getBankSizeKB() > 800 ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300' : 'bg-slate-100 dark:bg-pink-950/80 text-slate-600 dark:text-pink-200'}" title="Giới hạn tối đa 1.000 KB cho 1 tài liệu Firebase Firestore. Nếu chèn nhiều ảnh hãy dùng link ảnh hoặc thư mục ./images/ trên GitHub.">📊 Dung lượng: ${getBankSizeKB()} / 1.000 KB</span>
           ${STATE.cloud.errorMsg ? `<span class="text-rose-500 font-bold">${escapeHtml(STATE.cloud.errorMsg)}</span>` : ''}
         </div>
         ${STATE.cloud.configured ? `
@@ -2219,11 +2348,12 @@ function openQuestionEditor(qId) {
       id: maxId + 1,
       topic: STATE.topics[0]?.id || 't1',
       text: '',
+      image: '',
       options: [
-        { text: '', explain: '' },
-        { text: '', explain: '' },
-        { text: '', explain: '' },
-        { text: '', explain: '' }
+        { text: '', explain: '', image: '' },
+        { text: '', explain: '', image: '' },
+        { text: '', explain: '', image: '' },
+        { text: '', explain: '', image: '' }
       ],
       correct: [0],
       note: ''
@@ -2231,7 +2361,14 @@ function openQuestionEditor(qId) {
   } else {
     const found = STATE.questions.find(q => q.id === qId);
     if (!found) return;
-    editingQuestionDraft = { isNew: false, ...cloneData(found) };
+    const copy = cloneData(found);
+    copy.image = copy.image || '';
+    copy.options = (copy.options || []).map(o => ({
+      text: o.text || '',
+      explain: o.explain || '',
+      image: o.image || ''
+    }));
+    editingQuestionDraft = { isNew: false, ...copy };
   }
   renderQuestionEditorModal();
 }
@@ -2240,27 +2377,91 @@ function syncQuestionDraftFromDOM() {
   if (!editingQuestionDraft) return;
   const tEl = document.getElementById('qe-topic');
   const textEl = document.getElementById('qe-text');
+  const imgEl = document.getElementById('qe-image');
   const noteEl = document.getElementById('qe-note');
   if (tEl) editingQuestionDraft.topic = tEl.value;
   if (textEl) editingQuestionDraft.text = textEl.value;
+  if (imgEl && !imgEl.dataset.isBase64) editingQuestionDraft.image = imgEl.value.trim();
   if (noteEl) editingQuestionDraft.note = noteEl.value;
 
   const newCorrect = [];
   editingQuestionDraft.options.forEach((opt, i) => {
     const oText = document.getElementById(`qe-opt-text-${i}`);
+    const oImg = document.getElementById(`qe-opt-img-${i}`);
     const oExp = document.getElementById(`qe-opt-exp-${i}`);
     const oChk = document.getElementById(`qe-opt-chk-${i}`);
     if (oText) opt.text = oText.value;
+    if (oImg && !oImg.dataset.isBase64) opt.image = oImg.value.trim();
     if (oExp) opt.explain = oExp.value;
     if (oChk && oChk.checked) newCorrect.push(i);
   });
   editingQuestionDraft.correct = newCorrect;
 }
 
+function updateDraftQuestionImageUrl(val) {
+  syncQuestionDraftFromDOM();
+  editingQuestionDraft.image = val.trim();
+  renderQuestionEditorModal();
+}
+
+async function handleQuestionImageUpload(event) {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file) return;
+  syncQuestionDraftFromDOM();
+  try {
+    const dataUrl = await compressImageFile(file, 720, 0.78);
+    editingQuestionDraft.image = dataUrl;
+    renderQuestionEditorModal();
+    showToast(`🖼️ Đã chèn ảnh câu hỏi (~${Math.round(dataUrl.length / 1024)} KB)!`);
+  } catch (err) {
+    showToast('❌ ' + (err?.message || 'Lỗi tải ảnh'));
+  }
+}
+
+function clearDraftQuestionImage() {
+  syncQuestionDraftFromDOM();
+  editingQuestionDraft.image = '';
+  renderQuestionEditorModal();
+}
+
+function updateDraftOptionImageUrl(idx, val) {
+  syncQuestionDraftFromDOM();
+  if (editingQuestionDraft.options[idx]) {
+    editingQuestionDraft.options[idx].image = val.trim();
+  }
+  renderQuestionEditorModal();
+}
+
+async function handleOptionImageUpload(idx, event) {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file) return;
+  syncQuestionDraftFromDOM();
+  try {
+    const dataUrl = await compressImageFile(file, 460, 0.75);
+    if (editingQuestionDraft.options[idx]) {
+      editingQuestionDraft.options[idx].image = dataUrl;
+    }
+    renderQuestionEditorModal();
+    showToast(`🖼️ Đã chèn ảnh cho đáp án ${LETTERS[idx] || idx + 1} (~${Math.round(dataUrl.length / 1024)} KB)!`);
+  } catch (err) {
+    showToast('❌ ' + (err?.message || 'Lỗi tải ảnh'));
+  }
+}
+
+function clearDraftOptionImage(idx) {
+  syncQuestionDraftFromDOM();
+  if (editingQuestionDraft.options[idx]) {
+    editingQuestionDraft.options[idx].image = '';
+  }
+  renderQuestionEditorModal();
+}
+
 function addDraftOption() {
   syncQuestionDraftFromDOM();
   if (editingQuestionDraft.options.length >= 8) return;
-  editingQuestionDraft.options.push({ text: '', explain: '' });
+  editingQuestionDraft.options.push({ text: '', explain: '', image: '' });
   renderQuestionEditorModal();
 }
 
@@ -2280,20 +2481,43 @@ function removeDraftOption(idx) {
 
 function renderQuestionEditorModal() {
   const d = editingQuestionDraft;
-  const optsHtml = d.options.map((opt, i) => `
-    <div class="p-3 rounded-2xl border-2 ${d.correct.includes(i) ? 'border-emerald-400 bg-emerald-50/50 dark:bg-emerald-950/30' : 'border-pink-200 dark:border-pink-900 bg-pink-50/30 dark:bg-[#1a0511]'} space-y-2">
-      <div class="flex items-center justify-between gap-2">
-        <label class="inline-flex items-center gap-2 text-xs font-extrabold cursor-pointer">
-          <input id="qe-opt-chk-${i}" type="checkbox" ${d.correct.includes(i) ? 'checked' : ''} class="w-4 h-4 accent-emerald-500" />
-          <span class="px-2 py-0.5 rounded-md bg-pink-500 text-white">${LETTERS[i] || i + 1}</span>
-          <span class="text-emerald-700 dark:text-emerald-300">Là đáp án đúng</span>
-        </label>
-        <button type="button" onclick="removeDraftOption(${i})" class="text-xs font-bold text-rose-500 hover:underline">Xóa ý</button>
+  const qImgSafe = getSafeImageSrc(d.image);
+  const qImgIsB64 = Boolean(d.image && d.image.startsWith('data:image/'));
+
+  const optsHtml = d.options.map((opt, i) => {
+    const optImgSafe = getSafeImageSrc(opt.image);
+    const optImgIsB64 = Boolean(opt.image && opt.image.startsWith('data:image/'));
+    return `
+      <div class="p-3 rounded-2xl border-2 ${d.correct.includes(i) ? 'border-emerald-400 bg-emerald-50/50 dark:bg-emerald-950/30' : 'border-pink-200 dark:border-pink-900 bg-pink-50/30 dark:bg-[#1a0511]'} space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <label class="inline-flex items-center gap-2 text-xs font-extrabold cursor-pointer">
+            <input id="qe-opt-chk-${i}" type="checkbox" ${d.correct.includes(i) ? 'checked' : ''} class="w-4 h-4 accent-emerald-500" />
+            <span class="px-2 py-0.5 rounded-md bg-pink-500 text-white">${LETTERS[i] || i + 1}</span>
+            <span class="text-emerald-700 dark:text-emerald-300">Là đáp án đúng</span>
+          </label>
+          <button type="button" onclick="removeDraftOption(${i})" class="text-xs font-bold text-rose-500 hover:underline">Xóa ý</button>
+        </div>
+        <input id="qe-opt-text-${i}" type="text" value="${escapeHtml(opt.text)}" placeholder="Nội dung phương án ${LETTERS[i]} (có thể để trống nếu chỉ dùng ảnh)..." class="w-full px-3 py-2 rounded-xl border border-pink-200 dark:border-pink-800 bg-white dark:bg-[#240818] text-xs sm:text-sm font-bold focus:outline-none focus:border-pink-500" />
+
+        <!-- Option Image Controls -->
+        <div class="flex flex-wrap items-center gap-1.5">
+          <input id="qe-opt-img-${i}" type="text" ${optImgIsB64 ? 'data-is-base64="1" readonly' : ''} value="${optImgIsB64 ? `[Ảnh tải từ máy ~${Math.round(opt.image.length / 1024)} KB]` : escapeHtml(opt.image || '')}" onchange="updateDraftOptionImageUrl(${i}, this.value)" placeholder="🖼️ Link ảnh đáp án ${LETTERS[i]} (https://... hoặc ./images/...)" class="flex-1 min-w-[180px] px-3 py-1.5 rounded-xl border border-pink-200 dark:border-pink-800 bg-white dark:bg-[#240818] text-[11px] font-semibold focus:outline-none focus:border-pink-500" />
+          <label class="px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold bg-sky-100 hover:bg-sky-200 dark:bg-sky-950 text-sky-700 dark:text-sky-200 cursor-pointer transition shrink-0">
+            📁 Chọn ảnh
+            <input type="file" accept="image/*" onchange="handleOptionImageUpload(${i}, event)" class="hidden" />
+          </label>
+          ${opt.image ? `<button type="button" onclick="clearDraftOptionImage(${i})" class="px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold bg-rose-100 hover:bg-rose-200 dark:bg-rose-950 text-rose-600 dark:text-rose-300 transition shrink-0">✕ Xóa ảnh</button>` : ''}
+        </div>
+        ${optImgSafe ? `
+          <div class="pt-1">
+            <img src="${escapeHtml(optImgSafe)}" alt="Xem trước ảnh ${LETTERS[i]}" onclick="openImageLightbox(this.src, 'Xem trước ảnh đáp án ${LETTERS[i]}')" class="max-h-28 rounded-xl border border-pink-200 dark:border-pink-800 bg-white object-contain cursor-zoom-in" />
+          </div>
+        ` : ''}
+
+        <textarea id="qe-opt-exp-${i}" rows="2" placeholder="Giải thích vì sao ý ${LETTERS[i]} đúng / sai..." class="w-full px-3 py-1.5 rounded-xl border border-pink-200 dark:border-pink-800 bg-white dark:bg-[#240818] text-xs focus:outline-none focus:border-pink-500">${escapeHtml(opt.explain)}</textarea>
       </div>
-      <input id="qe-opt-text-${i}" type="text" value="${escapeHtml(opt.text)}" placeholder="Nội dung phương án ${LETTERS[i]}..." class="w-full px-3 py-2 rounded-xl border border-pink-200 dark:border-pink-800 bg-white dark:bg-[#240818] text-xs sm:text-sm font-bold focus:outline-none focus:border-pink-500" />
-      <textarea id="qe-opt-exp-${i}" rows="2" placeholder="Giải thích vì sao ý ${LETTERS[i]} đúng / sai..." class="w-full px-3 py-1.5 rounded-xl border border-pink-200 dark:border-pink-800 bg-white dark:bg-[#240818] text-xs focus:outline-none focus:border-pink-500">${escapeHtml(opt.explain)}</textarea>
-    </div>
-  `).join('');
+    `;
+  }).join('');
 
   openEditorModal(`
     <div class="flex items-center justify-between mb-4">
@@ -2313,6 +2537,28 @@ function renderQuestionEditorModal() {
         <label class="block text-xs font-extrabold text-pink-700 dark:text-pink-300 mb-1">Nội dung câu hỏi:</label>
         <textarea id="qe-text" rows="3" placeholder="Nhập nội dung câu hỏi..." class="w-full px-3.5 py-2 rounded-2xl border-2 border-pink-200 dark:border-pink-800 bg-white dark:bg-[#1a0511] text-sm font-bold focus:outline-none focus:border-pink-500">${escapeHtml(d.text)}</textarea>
       </div>
+
+      <!-- Question Image Box -->
+      <div class="p-3 rounded-2xl bg-sky-50/60 dark:bg-sky-950/25 border border-sky-200 dark:border-sky-900 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <label class="text-xs font-extrabold text-sky-700 dark:text-sky-300">🖼️ Hình ảnh minh họa câu hỏi (tùy chọn — phả hệ, tế bào, biểu đồ...):</label>
+          <span class="text-[10px] font-bold text-slate-500 dark:text-pink-200/70">Dán link (không tốn dung lượng) hoặc tải ảnh từ máy</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <input id="qe-image" type="text" ${qImgIsB64 ? 'data-is-base64="1" readonly' : ''} value="${qImgIsB64 ? `[Ảnh tải từ máy ~${Math.round(d.image.length / 1024)} KB]` : escapeHtml(d.image || '')}" onchange="updateDraftQuestionImageUrl(this.value)" placeholder="Dán link https://... hoặc ./images/ten-anh.png" class="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl border border-sky-200 dark:border-sky-800 bg-white dark:bg-[#1a0511] text-xs font-semibold focus:outline-none focus:border-sky-500" />
+          <label class="px-3 py-1.5 rounded-xl text-xs font-extrabold bg-sky-500 hover:bg-sky-600 text-white cursor-pointer shadow-xs transition shrink-0">
+            📁 Tải ảnh từ máy
+            <input type="file" accept="image/*" onchange="handleQuestionImageUpload(event)" class="hidden" />
+          </label>
+          ${d.image ? `<button type="button" onclick="clearDraftQuestionImage()" class="px-3 py-1.5 rounded-xl text-xs font-extrabold bg-rose-100 hover:bg-rose-200 dark:bg-rose-950 text-rose-600 dark:text-rose-300 transition shrink-0">✕ Xóa ảnh</button>` : ''}
+        </div>
+        ${qImgSafe ? `
+          <div class="pt-1 flex justify-center">
+            <img src="${escapeHtml(qImgSafe)}" alt="Xem trước ảnh câu hỏi" onclick="openImageLightbox(this.src, 'Xem trước ảnh câu hỏi')" class="max-h-44 rounded-xl border border-sky-200 dark:border-sky-800 bg-white object-contain cursor-zoom-in shadow-xs" />
+          </div>
+        ` : ''}
+      </div>
+
       <div>
         <div class="flex items-center justify-between mb-2">
           <label class="text-xs font-extrabold text-pink-700 dark:text-pink-300">Các phương án (tick chọn 1 hoặc nhiều đáp án đúng):</label>
@@ -2322,15 +2568,17 @@ function renderQuestionEditorModal() {
       </div>
       <div>
         <label class="block text-xs font-extrabold text-pink-700 dark:text-pink-300 mb-1">Ghi chú bổ sung (tùy chọn):</label>
-        <input id="qe-note" type="text" value="${escapeHtml(d.note || '')}" placeholder="Ví dụ: Lưu ý câu bẫy hay đáp án đề cương..." class="w-full px-3.5 py-2 rounded-2xl border-2 border-pink-200 dark:border-pink-800 bg-white dark:bg-[#1a0511] text-xs font-semibold" />
+        <input id="qe-note" type="text" value="${escapeHtml(d.note || '')}" placeholder="Ví dụ: Lưu ý câu bẫy hay mẹo nhớ nhanh..." class="w-full px-3.5 py-2 rounded-2xl border-2 border-pink-200 dark:border-pink-800 bg-white dark:bg-[#1a0511] text-xs font-semibold" />
       </div>
-      <div class="flex justify-end gap-2 pt-2">
-        <button onclick="closeEditorModal()" class="px-4 py-2 rounded-full text-xs font-bold bg-pink-50 dark:bg-pink-950 text-pink-700 dark:text-pink-200 border border-pink-200 dark:border-pink-800">Hủy<button id="btn-ai-auto-explain" type="button" onclick="autoExplainQuestionWithAI()" class="px-4 py-2 rounded-full text-xs font-extrabold bg-gradient-to-r from-fuchsia-500 to-purple-500 hover:from-fuchsia-600 hover:to-purple-600 text-white shadow-kawaii-sm transition">✨ AI tự giải thích &amp; ghi chú</button>
+      <div class="flex flex-wrap justify-end gap-2 pt-2">
+        <button onclick="closeEditorModal()" class="px-4 py-2 rounded-full text-xs font-bold bg-pink-50 dark:bg-pink-950 text-pink-700 dark:text-pink-200 border border-pink-200 dark:border-pink-800">Hủy</button>
+        <button id="btn-ai-auto-explain" type="button" onclick="autoExplainQuestionWithAI()" class="px-4 py-2 rounded-full text-xs font-extrabold bg-gradient-to-r from-fuchsia-500 to-purple-500 hover:from-fuchsia-600 hover:to-purple-600 text-white shadow-kawaii-sm transition">✨ AI tự giải thích &amp; ghi chú</button>
         <button onclick="saveQuestionDraft()" class="px-5 py-2 rounded-full text-xs font-extrabold bg-gradient-to-r from-pink-500 to-rose-500 text-white shadow-kawaii-sm">💾 Lưu câu hỏi</button>
       </div>
     </div>
   `);
 }
+
 async function autoExplainQuestionWithAI() {
   syncQuestionDraftFromDOM();
   const d = editingQuestionDraft;
@@ -2338,8 +2586,8 @@ async function autoExplainQuestionWithAI() {
     showToast('⚠️ Hãy nhập nội dung câu hỏi trước!');
     return;
   }
-  if (d.options.some(o => !o.text.trim())) {
-    showToast('⚠️ Hãy nhập đủ nội dung các phương án A/B/C/D trước!');
+  if (d.options.some(o => !o.text.trim() && !(o.image && o.image.trim()))) {
+    showToast('⚠️ Hãy nhập đủ nội dung (hoặc ảnh) các phương án trước!');
     return;
   }
   if (d.correct.length === 0) {
@@ -2355,7 +2603,7 @@ async function autoExplainQuestionWithAI() {
   }
 
   const optionsList = d.options
-    .map((o, i) => `${LETTERS[i] || i + 1}. ${o.text.trim()}`)
+    .map((o, i) => `${LETTERS[i] || i + 1}. ${o.text.trim() || '[Phương án hình ảnh]'}`)
     .join('\n');
   const correctLabels = d.correct.map(i => LETTERS[i] || i + 1).join(', ');
 
@@ -2384,6 +2632,10 @@ async function autoExplainQuestionWithAI() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: prompt, history: [], model })
       });
+      const ct = resp.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        throw new Error(resp.status === 504 ? 'Quá thời gian chờ (504), bạn bấm thử lại nhé!' : `Lỗi máy chủ HTTP ${resp.status}`);
+      }
       const data = await resp.json();
       if (!resp.ok) throw new Error(data?.error || `HTTP ${resp.status}`);
       rawReply = data.reply || '';
@@ -2428,6 +2680,7 @@ async function autoExplainQuestionWithAI() {
     }
   }
 }
+
 function saveQuestionDraft() {
   syncQuestionDraftFromDOM();
   const d = editingQuestionDraft;
@@ -2435,8 +2688,8 @@ function saveQuestionDraft() {
     showToast('⚠️ Vui lòng nhập nội dung câu hỏi!');
     return;
   }
-  if (d.options.some(o => !o.text.trim())) {
-    showToast('⚠️ Không để trống nội dung phương án!');
+  if (d.options.some(o => !o.text.trim() && !(o.image && o.image.trim()))) {
+    showToast('⚠️ Mỗi phương án cần có nội dung chữ hoặc hình ảnh!');
     return;
   }
   if (d.correct.length === 0) {
@@ -2447,13 +2700,20 @@ function saveQuestionDraft() {
     id: d.id,
     topic: d.topic,
     text: d.text.trim(),
-    options: d.options.map(o => ({
-      text: o.text.trim(),
-      explain: o.explain.trim() || 'Chưa có lời giải thích chi tiết.'
-    })),
+    options: d.options.map(o => {
+      const item = {
+        text: o.text.trim(),
+        explain: o.explain.trim() || 'Chưa có lời giải thích chi tiết.'
+      };
+      if (o.image && o.image.trim()) item.image = o.image.trim();
+      return item;
+    }),
     correct: d.correct,
     note: (d.note || '').trim()
   };
+  if (d.image && d.image.trim()) {
+    cleanQ.image = d.image.trim();
+  }
   if (d.isNew) {
     STATE.questions.push(cleanQ);
   } else {
@@ -2713,9 +2973,16 @@ async function checkVercelServerAI() {
   }
 }
 
+function getActiveAIModel() {
+  const saved = localStorage.getItem(STORAGE_KEYS.AI_MODEL) || '';
+  if (saved === 'gemini-3.5-flash-lite' || saved === 'gemini-3.5-flash') return saved;
+  localStorage.setItem(STORAGE_KEYS.AI_MODEL, 'gemini-3.5-flash-lite');
+  return 'gemini-3.5-flash-lite';
+}
+
 function refreshAIKeyUI() {
   const key = localStorage.getItem(STORAGE_KEYS.AI_KEY) || '';
-  const model = localStorage.getItem(STORAGE_KEYS.AI_MODEL) || 'gemini-2.5-flash';
+  const model = getActiveAIModel();
   const input = document.getElementById('ai-key-input');
   const badge = document.getElementById('ai-key-badge');
   const status = document.getElementById('ai-key-status-text');
@@ -2849,7 +3116,7 @@ function askAIAboutQuestion(orderIdx, isFromResult) {
     }
   }
   if (!item) return;
-  const optsLines = item.displayOptions.map(o => `${o.letter}. ${o.text}`).join('\n');
+  const optsLines = item.displayOptions.map(o => `${o.letter}. ${o.text || '[Hình ảnh]'}`).join('\n');
   const prompt = isFromResult
     ? `Hãy phân tích thật dễ hiểu và cho mẹo ghi nhớ nhanh câu hỏi Sinh học - Di truyền sau (mã #${item.question.id}):\n"${item.question.text}"\n${optsLines}`
     : `Mình đang làm câu #${item.question.id} sau, hãy gợi ý tư duy và giải thích bản chất sinh học giúp mình hiểu rõ:\n"${item.question.text}"\n${optsLines}`;
@@ -2866,7 +3133,7 @@ async function sendAIMessage() {
 
   const personalKey = (localStorage.getItem(STORAGE_KEYS.AI_KEY) || '').trim();
   const canTryVercel = location.protocol.startsWith('http') && !personalKey;
-  const model = localStorage.getItem(STORAGE_KEYS.AI_MODEL) || 'gemini-2.5-flash';
+  const model = getActiveAIModel();
 
   if (!personalKey && !canTryVercel) {
     STATE.ai.messages.push({ role: 'user', text: userText });
@@ -2900,7 +3167,13 @@ async function sendAIMessage() {
       });
       const contentType = resp.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
-        throw new Error('SERVER_NOT_FOUND');
+        if (resp.status === 504) {
+          throw new Error('Máy chủ AI xử lý hơi lâu (quá thời gian chờ 504). Hãy gửi lại hoặc chuyển sang gemini-3.5-flash-lite!');
+        }
+        if (resp.status === 404) {
+          throw new Error('SERVER_NOT_FOUND');
+        }
+        throw new Error(`Máy chủ phản hồi lỗi HTTP ${resp.status}`);
       }
       const data = await resp.json();
       if (!resp.ok) {
@@ -2952,7 +3225,7 @@ async function sendAIMessage() {
     } else {
       STATE.ai.messages.push({
         role: 'assistant',
-        text: `⚠️ Không thể kết nối Gia sư AI (**${err.message}**).\n- Kiểm tra lại API Key hoặc thử đổi sang mô hình \`gemini-2.5-flash-lite\` nếu vượt hạn mức phút.`
+        text: `⚠️ Không thể kết nối Gia sư AI (**${err.message}**).\n- Kiểm tra lại API Key hoặc thử đổi sang mô hình \`gemini-3.5-flash-lite\` nếu vượt hạn mức phút.`
       });
     }
   } finally {
@@ -2985,6 +3258,7 @@ document.addEventListener('keydown', (e) => {
     closeBankKeyModal();
     closeConfirmModal();
     closeEditorModal();
+    closeImageLightbox();
     if (STATE.ai.open) closeAIChat();
   }
 });
