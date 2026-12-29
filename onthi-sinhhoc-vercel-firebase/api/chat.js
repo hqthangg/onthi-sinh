@@ -1,10 +1,13 @@
 // Vercel Serverless Function: /api/chat
 // Giấu tuyệt đối GEMINI_API_KEY trên máy chủ Vercel để cả lớp dùng Gia sư AI không cần nhập Key!
 
+// Vercel Serverless Function: /api/chat
+const DEFAULT_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+
 const ALLOWED_MODELS = new Set([
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-2.0-flash'
+  'gemini-3.5-flash-lite',
+  'gemini-3.5-flash',
+  DEFAULT_MODEL
 ]);
 
 const SYSTEM_PROMPT =
@@ -22,16 +25,12 @@ module.exports = async function handler(req, res) {
   }
 
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  const defaultModel = ALLOWED_MODELS.has(process.env.GEMINI_MODEL)
-    ? process.env.GEMINI_MODEL
-    : 'gemini-2.5-flash';
 
-  // GET /api/chat -> kiểm tra trạng thái đã gắn key trên Vercel hay chưa
   if (req.method === 'GET') {
     return res.status(200).json({
       ok: true,
       configured: Boolean(apiKey),
-      defaultModel
+      defaultModel: DEFAULT_MODEL
     });
   }
 
@@ -56,8 +55,8 @@ module.exports = async function handler(req, res) {
       return res.status(400).json({ error: 'Câu hỏi quá dài (tối đa 4000 ký tự).' });
     }
 
-    const requestedModel = String(body.model || defaultModel).trim();
-    const model = ALLOWED_MODELS.has(requestedModel) ? requestedModel : defaultModel;
+    const requestedModel = String(body.model || '').trim();
+    const model = ALLOWED_MODELS.has(requestedModel) ? requestedModel : DEFAULT_MODEL;
 
     const rawHistory = Array.isArray(body.history) ? body.history.slice(-6) : [];
     const contents = rawHistory
